@@ -92,6 +92,7 @@ fn on_key(s: &mut AppState, event: &KeyEvent, _tx: &mut Tx) -> bool {
         return false;
     }
     match &event.key {
+        Key::Escape if s.zoom > 1.0 => s.lightbox_reset_view(),
         Key::Left => s.step_selected_asset(-1),
         Key::Right => s.step_selected_asset(1),
         Key::Text(t) if t.eq_ignore_ascii_case("r") => {
@@ -429,5 +430,184 @@ mod tests {
         }
         let off_y = rt.scroll_offset_f64("home-scroll").map(|(_, o)| o).unwrap_or(0.0);
         assert!(off_y > 10.0, "expected home-scroll to move, got {off_y}");
+    }
+
+    #[test]
+    fn lightbox_pinch_ctrl_wheel_and_two_finger_pan_work() {
+        let path = sample_card_path();
+        if path.is_none() {
+            return;
+        }
+        let mut s = AppState::new(path);
+        assert!(s.select_by_stem("ISA07533"));
+        s.nav = NavSection::Viewer;
+        s.preload_selected_preview_sync();
+        let mut rt = Runtime::new(s, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let stage = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("lightbox-stage"))
+            .expect("missing lightbox-stage");
+        let cx = stage.rect[0] + stage.rect[2] * 0.5;
+        let cy = stage.rect[1] + stage.rect[3] * 0.5;
+
+        // Touchpad / touchscreen pinch anchored right-of-center & above-center
+        rt.magnify_event(
+            rune::MagnifyEvent::new(0.5)
+                .at(cx + 80.0, cy - 40.0)
+                .phase(rune::GesturePhase::Moved),
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.zoom > 1.4,
+            "expected zoom > 1.4 after pinch, got {}",
+            rt.state.zoom
+        );
+        assert!(
+            rt.state.pan.0 < 0.0,
+            "expected pan.0 < 0 to anchor right-of-center pinch, got {:?}",
+            rt.state.pan
+        );
+
+        let pan_before = rt.state.pan;
+        rt.wheel_event(
+            rune::WheelEvent::new(40.0, -30.0)
+                .at(cx, cy)
+                .precise(true)
+                .phase(rune::GesturePhase::Moved),
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(
+            (rt.state.pan.0 - (pan_before.0 + 40.0)).abs() < 0.5
+                && (rt.state.pan.1 - (pan_before.1 - 30.0)).abs() < 0.5,
+            "expected two-finger pan delta (40, -30), before={pan_before:?}, after={:?}",
+            rt.state.pan
+        );
+
+        // Ctrl+wheel zooms back out
+        let zoom_before = rt.state.zoom;
+        rt.magnify_event(rune::MagnifyEvent::new(-0.6).at(cx, cy).wheel(true));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.zoom < zoom_before,
+            "expected Ctrl+wheel to zoom out from {zoom_before}, got {}",
+            rt.state.zoom
+        );
+    }
+
+    #[test]
+    fn lightbox_swipe_navigates_at_fit_and_ignores_momentum() {
+        let path = sample_card_path();
+        if path.is_none() {
+            return;
+        }
+        let mut s = AppState::new(path);
+        assert!(s.select_by_stem("ISA07533"));
+        let start_idx = s.selected_asset_idx.unwrap();
+        s.nav = NavSection::Viewer;
+        s.preload_selected_preview_sync();
+        let mut rt = Runtime::new(s, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let stage = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("lightbox-stage"))
+            .expect("missing lightbox-stage");
+        let cx = stage.rect[0] + stage.rect[2] * 0.5;
+        let cy = stage.rect[1] + stage.rect[3] * 0.5;
+
+        // 2-finger touchpad swipe left
+        rt.wheel_event(
+            rune::WheelEvent::new(-45.0, 0.0)
+                .at(cx, cy)
+                .precise(true)
+                .phase(rune::GesturePhase::Began),
+        );
+        rt.wheel_event(
+            rune::WheelEvent::new(-45.0, 0.0)
+                .at(cx, cy)
+                .precise(true)
+                .phase(rune::GesturePhase::Moved),
+        );
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.selected_asset_idx,
+            Some(start_idx + 1),
+            "expected swipe left to advance asset"
+        );
+
+        // Trailing momentum event must not double-skip
+        rt.wheel_event(
+            rune::WheelEvent::new(-120.0, 0.0)
+                .at(cx, cy)
+                .precise(true)
+                .momentum(true)
+                .phase(rune::GesturePhase::Moved),
+        );
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.selected_asset_idx,
+            Some(start_idx + 1),
+            "momentum must not double-skip"
+        );
+
+        rt.wheel_event(
+            rune::WheelEvent::new(0.0, 0.0)
+                .at(cx, cy)
+                .precise(true)
+                .phase(rune::GesturePhase::Ended),
+        );
+        rt.frame(1.0 / 60.0);
+
+        // 1-finger touchscreen swipe right -> back to start_idx
+        rt.touch(1, rune::TouchPhase::Started, cx - 80.0, cy, 0.0);
+        rt.touch(1, rune::TouchPhase::Moved, cx + 60.0, cy, 0.02);
+        rt.touch(1, rune::TouchPhase::Ended, cx + 60.0, cy, 0.04);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.selected_asset_idx,
+            Some(start_idx),
+            "expected touch swipe right to go back"
+        );
+    }
+
+    #[test]
+    fn lightbox_touch_pinch_zooms_image() {
+        let path = sample_card_path();
+        if path.is_none() {
+            return;
+        }
+        let mut s = AppState::new(path);
+        assert!(s.select_by_stem("ISA07533"));
+        s.nav = NavSection::Viewer;
+        s.preload_selected_preview_sync();
+        let mut rt = Runtime::new(s, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let stage = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("lightbox-stage"))
+            .expect("missing lightbox-stage");
+        let cx = stage.rect[0] + stage.rect[2] * 0.5;
+        let cy = stage.rect[1] + stage.rect[3] * 0.5;
+
+        rt.touch(1, rune::TouchPhase::Started, cx - 40.0, cy, 0.0);
+        rt.touch(2, rune::TouchPhase::Started, cx + 40.0, cy, 0.01);
+        rt.touch(1, rune::TouchPhase::Moved, cx - 90.0, cy, 0.02);
+        rt.touch(2, rune::TouchPhase::Moved, cx + 90.0, cy, 0.03);
+        rt.touch(1, rune::TouchPhase::Ended, cx - 90.0, cy, 0.04);
+        rt.touch(2, rune::TouchPhase::Ended, cx + 90.0, cy, 0.05);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.state.zoom > 1.2,
+            "expected touch pinch to zoom image above 1.2, got {}",
+            rt.state.zoom
+        );
     }
 }

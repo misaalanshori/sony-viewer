@@ -244,6 +244,9 @@ pub struct AppState {
     pub show_faces: bool,
     pub zoom: f32,
     pub pan: (f32, f32),
+    pub lightbox_stage_size: (f32, f32),
+    pub lightbox_swipe_accum: f32,
+    pub lightbox_swipe_triggered: bool,
     pub previews: HashMap<String, (Pixels, u32, u32)>,
     pub pending_previews: HashSet<String>,
     pub preview_errors: HashMap<String, String>,
@@ -305,6 +308,9 @@ impl AppState {
             show_faces: true,
             zoom: 1.0,
             pan: (0.0, 0.0),
+            lightbox_stage_size: (820.0, 620.0),
+            lightbox_swipe_accum: 0.0,
+            lightbox_swipe_triggered: false,
             previews: HashMap::new(),
             pending_previews: HashSet::new(),
             preview_errors: HashMap::new(),
@@ -357,6 +363,8 @@ impl AppState {
         self.video_rtmd_frame = None;
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
+        self.lightbox_swipe_accum = 0.0;
+        self.lightbox_swipe_triggered = false;
         self.lens_filter = None;
         self.inp_type_filter = None;
         self.selected_inp_id = None;
@@ -633,6 +641,64 @@ impl AppState {
         self.open_hex_file(path, label, next);
     }
 
+    pub fn lightbox_reset_view(&mut self) {
+        self.zoom = 1.0;
+        self.pan = (0.0, 0.0);
+        self.lightbox_swipe_accum = 0.0;
+        self.lightbox_swipe_triggered = false;
+    }
+
+    pub fn lightbox_zoom_by(&mut self, factor: f32, anchor: Option<(f32, f32)>) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let old_zoom = self.zoom.max(1.0);
+        let new_zoom = (old_zoom * factor).clamp(1.0, 6.0);
+        if new_zoom <= 1.001 {
+            self.zoom = 1.0;
+            self.pan = (0.0, 0.0);
+            return;
+        }
+        if let Some((ax, ay)) = anchor
+            && ax.is_finite()
+            && ay.is_finite()
+        {
+            let (sw, sh) = self.lightbox_stage_size;
+            let ox = ax - sw * 0.5;
+            let oy = ay - sh * 0.5;
+            let ratio = new_zoom / old_zoom;
+            self.pan.0 = self.pan.0 * ratio + ox * (1.0 - ratio);
+            self.pan.1 = self.pan.1 * ratio + oy * (1.0 - ratio);
+        }
+        self.zoom = new_zoom;
+        self.clamp_lightbox_pan();
+    }
+
+    pub fn lightbox_pan_by(&mut self, dx: f32, dy: f32) {
+        if self.zoom <= 1.0 || !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        self.pan.0 += dx;
+        self.pan.1 += dy;
+        self.clamp_lightbox_pan();
+    }
+
+    fn clamp_lightbox_pan(&mut self) {
+        let (sw, sh) = self.lightbox_stage_size;
+        let max_x = ((sw * (self.zoom - 1.0) * 0.6).max(300.0 * (self.zoom - 1.0))).max(0.0);
+        let max_y = ((sh * (self.zoom - 1.0) * 0.6).max(240.0 * (self.zoom - 1.0))).max(0.0);
+        self.pan.0 = self.pan.0.clamp(-max_x, max_x);
+        self.pan.1 = self.pan.1.clamp(-max_y, max_y);
+    }
+
+    pub fn lightbox_toggle_double_tap_zoom(&mut self, anchor: Option<(f32, f32)>) {
+        if self.zoom > 1.05 {
+            self.lightbox_reset_view();
+        } else {
+            self.lightbox_zoom_by(2.5 / self.zoom.max(1.0), anchor);
+        }
+    }
+
     pub fn step_selected_asset(&mut self, delta: isize) {
         let Some(card) = &self.card else {
             return;
@@ -644,8 +710,7 @@ impl AppState {
         let len = card.assets.len() as isize;
         let next = (cur + delta).rem_euclid(len) as usize;
         self.selected_asset_idx = Some(next);
-        self.zoom = 1.0;
-        self.pan = (0.0, 0.0);
+        self.lightbox_reset_view();
     }
 
     pub fn preview_cache_key(&self, asset_id: &str) -> String {
@@ -1025,6 +1090,8 @@ impl AppState {
         self.video_rtmd_frame = None;
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
+        self.lightbox_swipe_accum = 0.0;
+        self.lightbox_swipe_triggered = false;
         self.inp_type_filter = None;
         self.selected_inp_id = None;
         self.selected_prv_idx = None;

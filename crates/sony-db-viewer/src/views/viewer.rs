@@ -1,4 +1,7 @@
-use rune::{Color, Drag, El, Phase, PlayerState, ScrollSpec, SurfaceFit, col, el, row, text};
+use rune::{
+    Color, Drag, El, GesturePhase, MagnifyEvent, Phase, PlayerState, ScrollSpec, SurfaceFit,
+    WheelEvent, col, el, row, text,
+};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use sony_card::{MediaKind, format_duration_ms};
 
@@ -123,17 +126,14 @@ fn view_photo_lightbox(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> 
             Button::new("Fit")
                 .control_size(ControlSize::Small)
                 .variant(ButtonVariant::Ghost)
-                .on_press(|st: &mut AppState| {
-                    st.zoom = 1.0;
-                    st.pan = (0.0, 0.0);
-                })
+                .on_press(|st: &mut AppState| st.lightbox_reset_view())
                 .build(k),
         )
         .child(
             Button::new("−")
                 .control_size(ControlSize::Small)
                 .variant(ButtonVariant::Ghost)
-                .on_press(|st: &mut AppState| st.zoom = (st.zoom / 1.25).clamp(1.0, 4.0))
+                .on_press(|st: &mut AppState| st.lightbox_zoom_by(1.0 / 1.25, None))
                 .build(k),
         )
         .child(
@@ -145,11 +145,11 @@ fn view_photo_lightbox(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> 
             Button::new("+")
                 .control_size(ControlSize::Small)
                 .variant(ButtonVariant::Ghost)
-                .on_press(|st: &mut AppState| st.zoom = (st.zoom * 1.25).clamp(1.0, 4.0))
+                .on_press(|st: &mut AppState| st.lightbox_zoom_by(1.25, None))
                 .build(k),
         );
 
-    let stage_inner = if let Some((px, iw, ih)) = preview_entry {
+    let stage_content = if let Some((px, iw, ih)) = preview_entry {
         let orient = s
             .arw_metas
             .get(&asset.id)
@@ -161,9 +161,18 @@ fn view_photo_lightbox(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> 
             .map(|m| (m.crop_size.0 as f32, m.crop_size.1 as f32))
             .unwrap_or((6000.0, 4000.0));
 
-        // Compute exact fitted image box inside an 860x620 reference frame scaled by zoom.
-        let max_w = 820.0f32;
-        let max_h = 620.0f32;
+        // Fit image responsively inside the measured lightbox stage, scaled by zoom.
+        let (stage_w, stage_h) = s.lightbox_stage_size;
+        let max_w = if stage_w >= 100.0 {
+            (stage_w - 24.0).max(100.0)
+        } else {
+            820.0
+        };
+        let max_h = if stage_h >= 100.0 {
+            (stage_h - 24.0).max(100.0)
+        } else {
+            620.0
+        };
         let aspect = (*iw as f32 / (*ih as f32).max(1.0)).max(0.1);
         let (base_w, base_h) = if max_w / max_h > aspect {
             (max_h * aspect, max_h)
@@ -219,56 +228,124 @@ fn view_photo_lightbox(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> 
             }
         }
 
-        // Center container holding the image (plus drag-to-pan when zoomed).
-        row()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .center()
-            .clip_rounded(8.0)
-            .fill(Color::BLACK)
-            .on_drag(|st: &mut AppState, d: &mut Drag, _| {
-                if st.zoom > 1.0 && matches!(d.phase, Phase::Move) {
-                    st.pan.0 = (st.pan.0 + d.dx).clamp(-600.0, 600.0);
-                    st.pan.1 = (st.pan.1 + d.dy).clamp(-600.0, 600.0);
-                }
-            })
-            .child(el().size(disp_w, disp_h).child(img_box))
+        el().size(disp_w, disp_h).child(img_box)
     } else if let Some(e) = err {
-        col()
-            .w_full()
-            .grow(1.0)
-            .center()
-            .fill(Color::BLACK)
-            .radius(8.0)
-            .child(
-                text(format!("Decode error: {e}"))
-                    .font(k.ty.body)
-                    .color(theme::status_err(s.dark)),
-            )
+        col().center().child(
+            text(format!("Decode error: {e}"))
+                .font(k.ty.body)
+                .color(theme::status_err(s.dark)),
+        )
     } else {
-        col()
-            .w_full()
-            .grow(1.0)
-            .center()
-            .gap(6.0)
-            .fill(Color::BLACK)
-            .radius(8.0)
-            .child(
-                text(if is_loading {
-                    match s.decode_mode {
-                        DecodeMode::EmbeddedPreview => "Decoding 1616×1080 embedded JPEG preview…",
-                        DecodeMode::Arw2Raw14Bit => {
-                            "Decompressing & demosaicing 14-bit Sony ARW2 RAW…"
+        col().center().gap(6.0).child(
+            text(if is_loading {
+                match s.decode_mode {
+                    DecodeMode::EmbeddedPreview => "Decoding 1616×1080 embedded JPEG preview…",
+                    DecodeMode::Arw2Raw14Bit => {
+                        "Decompressing & demosaicing 14-bit Sony ARW2 RAW…"
+                    }
+                }
+            } else {
+                "Preparing preview…"
+            })
+            .font(k.ty.body)
+            .color(k.c.text_weak),
+        )
+    };
+
+    // Always attach gesture handlers to the stage (even while decoding/loading the next photo).
+    let stage_inner = row()
+        .key("lightbox-stage")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .clip_rounded(8.0)
+        .fill(Color::BLACK)
+        .on_layout_tx(|st: &mut AppState, r: [f32; 4], tx| {
+            let (w, h) = (r[2], r[3]);
+            if w >= 100.0
+                && h >= 100.0
+                && ((w - st.lightbox_stage_size.0).abs() > 1.0
+                    || (h - st.lightbox_stage_size.1).abs() > 1.0)
+            {
+                st.lightbox_stage_size = (w, h);
+            } else {
+                tx.live_only();
+            }
+        })
+        .on_magnify(|st: &mut AppState, ev: MagnifyEvent, _| {
+            if ev.delta.is_finite() && ev.delta != 0.0 {
+                let factor = (1.0 + ev.delta).clamp(0.5, 2.0);
+                st.lightbox_zoom_by(factor, Some((ev.x, ev.y)));
+            }
+            true
+        })
+        .on_smart_magnify(|st: &mut AppState, x: f32, y: f32, _| {
+            st.lightbox_toggle_double_tap_zoom(Some((x, y)));
+            true
+        })
+        .on_double_press(|st: &mut AppState| {
+            st.lightbox_toggle_double_tap_zoom(None);
+        })
+        .on_wheel(|st: &mut AppState, ev: WheelEvent, _| {
+            if st.zoom > 1.0 {
+                st.lightbox_pan_by(ev.dx, ev.dy);
+                return true;
+            }
+            match ev.phase {
+                GesturePhase::Began => {
+                    st.lightbox_swipe_accum = 0.0;
+                    st.lightbox_swipe_triggered = false;
+                }
+                GesturePhase::Ended => {
+                    st.lightbox_swipe_accum = 0.0;
+                    st.lightbox_swipe_triggered = false;
+                }
+                GesturePhase::Moved => {}
+            }
+            if !ev.momentum
+                && !st.lightbox_swipe_triggered
+                && ev.dx.is_finite()
+                && ev.dx.abs() > ev.dy.abs() * 1.25
+            {
+                st.lightbox_swipe_accum += ev.dx;
+                if st.lightbox_swipe_accum <= -70.0 {
+                    st.step_selected_asset(1);
+                    st.lightbox_swipe_triggered = true;
+                    st.lightbox_swipe_accum = 0.0;
+                } else if st.lightbox_swipe_accum >= 70.0 {
+                    st.step_selected_asset(-1);
+                    st.lightbox_swipe_triggered = true;
+                    st.lightbox_swipe_accum = 0.0;
+                }
+            }
+            true
+        })
+        .on_drag(|st: &mut AppState, d: &mut Drag, _| {
+            if st.zoom > 1.0 {
+                if matches!(d.phase, Phase::Move) {
+                    st.lightbox_pan_by(d.dx, d.dy);
+                }
+            } else if d.touch() {
+                match d.phase {
+                    Phase::Down => d.set_data_xy([0.0, 0.0]),
+                    Phase::Move => {
+                        let prev = d.data_xy();
+                        d.set_data_xy([prev[0] + d.dx, prev[1] + d.dy]);
+                    }
+                    Phase::Up => {
+                        let [total_dx, total_dy] = d.data_xy();
+                        if !d.cancelled()
+                            && total_dx.abs() > 55.0
+                            && total_dx.abs() > total_dy.abs() * 1.3
+                        {
+                            st.step_selected_asset(if total_dx < 0.0 { 1 } else { -1 });
                         }
                     }
-                } else {
-                    "Preparing preview…"
-                })
-                .font(k.ty.body)
-                .color(k.c.text_weak),
-            )
-    };
+                }
+            }
+        })
+        .child(stage_content);
 
     let footer_hint = row()
         .w_full()
@@ -285,7 +362,7 @@ fn view_photo_lightbox(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> 
             .color(k.c.text_weak),
         )
         .child(
-            text("Keys: ←/→ navigate · R toggle RAW · F toggle faces")
+            text("Pinch / Ctrl+wheel zoom · Double-tap fit · Swipe or ←/→ navigate · R RAW · F faces")
                 .font(k.ty.small)
                 .color(k.c.text_weak),
         );
