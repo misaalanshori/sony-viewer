@@ -929,8 +929,271 @@ fn r_u32(b: &[u8], off: usize, le: bool) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    struct TiffBuilder {
+        buf: Vec<u8>,
+    }
+
+    impl TiffBuilder {
+        fn new() -> Self {
+            Self { buf: Vec::new() }
+        }
+        fn pad_even(&mut self) {
+            if !self.buf.len().is_multiple_of(2) {
+                self.buf.push(0);
+            }
+        }
+        fn append(&mut self, bytes: &[u8]) -> u32 {
+            self.pad_even();
+            let off = self.buf.len() as u32;
+            self.buf.extend_from_slice(bytes);
+            off
+        }
+        fn write_ifd(&mut self, mut entries: Vec<(u16, u16, u32, u32)>) -> u32 {
+            self.pad_even();
+            entries.sort_by_key(|e| e.0);
+            let off = self.buf.len() as u32;
+            self.buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for (tag, typ, cnt, val) in entries {
+                self.buf.extend_from_slice(&tag.to_le_bytes());
+                self.buf.extend_from_slice(&typ.to_le_bytes());
+                self.buf.extend_from_slice(&cnt.to_le_bytes());
+                self.buf.extend_from_slice(&val.to_le_bytes());
+            }
+            self.buf.extend_from_slice(&0u32.to_le_bytes());
+            off
+        }
+        fn i16_bytes(vals: &[i16]) -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+        fn u16_bytes(vals: &[u16]) -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+        fn u32_bytes(vals: &[u32]) -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+        fn i32_bytes(vals: &[i32]) -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+    }
+
+    /// Generates a compact, valid little-endian ARW2 file with encrypted SR2DataIFD,
+    /// camera color matrix, DRO tone LUT, 6 WB presets, and optical lens correction curves.
+    pub(crate) fn build_synthetic_arw2_bytes(width: u16, height: u16, orientation: u16) -> Vec<u8> {
+        assert!(width.is_multiple_of(32) && width > 0 && height > 0);
+        let mut b = TiffBuilder::new();
+        b.buf.extend_from_slice(b"II");
+        b.buf.extend_from_slice(&42u16.to_le_bytes());
+        b.buf.extend_from_slice(&0u32.to_le_bytes()); // IFD0 offset placeholder
+
+        // Build encrypted SR2DataIFD region with absolute TIFF offsets.
+        let sr2_data_start = b.buf.len() as u32;
+        let sr2_key = 0x4433_2211u32;
+        let cm_vals: [i16; 9] = [1280, -211, -12, 64, 1151, -159, 31, -259, 1284];
+        let lut_x: Vec<i32> = (1..=16).map(|i| i * 2048).collect();
+        let lut_y: Vec<i32> = (1..=16)
+            .map(|i| ((i as f64 / 16.0).powf(0.55) * 262_000.0) as i32)
+            .collect();
+        let wb_defs: [(u16, [i16; 3]); 6] = [
+            (0x7820, [2624, 1024, 1884]), // Daylight
+            (0x7821, [2828, 1024, 1724]), // Cloudy
+            (0x7825, [3112, 1024, 1548]), // Shade
+            (0x7822, [1632, 1024, 3456]), // Tungsten
+            (0x7824, [2372, 1024, 2128]), // Fluorescent
+            (0x7823, [3092, 1024, 1644]), // Flash
+        ];
+
+        // Reserve SR2DataIFD header slot: count(2) + 9 entries * 12 + next(4) = 114 bytes.
+        let sr2_entry_count = 9usize;
+        let sr2_ifd_len = 2 + sr2_entry_count * 12 + 4;
+        b.buf.resize(sr2_data_start as usize + sr2_ifd_len, 0);
+
+        let cm_off = b.append(&TiffBuilder::i16_bytes(&cm_vals));
+        let lx_off = b.append(&TiffBuilder::i32_bytes(&lut_x));
+        let ly_off = b.append(&TiffBuilder::i32_bytes(&lut_y));
+        let mut sr2_entries: Vec<(u16, u16, u32, u32)> = vec![
+            (0x7800, 8, 9, cm_off),
+            (0x7805, 9, lut_x.len() as u32, lx_off),
+            (0x7806, 9, lut_y.len() as u32, ly_off),
+        ];
+        for (tag, vals) in wb_defs {
+            let off = b.append(&TiffBuilder::i16_bytes(&vals));
+            sr2_entries.push((tag, 8, 3, off));
+        }
+        sr2_entries.sort_by_key(|e| e.0);
+        // Align SR2DataIFD length to multiple of 4 bytes for sony_decrypt.
+        while !(b.buf.len() - sr2_data_start as usize).is_multiple_of(4) {
+            b.buf.push(0);
+        }
+        let sr2_data_len = (b.buf.len() - sr2_data_start as usize) as u32;
+        // Write SR2DataIFD table at sr2_data_start.
+        let mut p = sr2_data_start as usize;
+        b.buf[p..p + 2].copy_from_slice(&(sr2_entries.len() as u16).to_le_bytes());
+        p += 2;
+        for (tag, typ, cnt, val) in sr2_entries {
+            b.buf[p..p + 2].copy_from_slice(&tag.to_le_bytes());
+            b.buf[p + 2..p + 4].copy_from_slice(&typ.to_le_bytes());
+            b.buf[p + 4..p + 8].copy_from_slice(&cnt.to_le_bytes());
+            b.buf[p + 8..p + 12].copy_from_slice(&val.to_le_bytes());
+            p += 12;
+        }
+        b.buf[p..p + 4].copy_from_slice(&0u32.to_le_bytes());
+        // Encrypt SR2DataIFD in place (sony_decrypt is an XOR stream cipher, self-inverse).
+        let enc = sony_decrypt(
+            &b.buf[sr2_data_start as usize..sr2_data_start as usize + sr2_data_len as usize],
+            sr2_key,
+        );
+        b.buf[sr2_data_start as usize..sr2_data_start as usize + sr2_data_len as usize]
+            .copy_from_slice(&enc);
+
+        let sr2_sub_off = b.write_ifd(vec![
+            (0x7200, 4, 1, sr2_data_start),
+            (0x7201, 4, 1, sr2_data_len),
+            (0x7221, 7, 4, sr2_key),
+        ]);
+
+        // Sony MakerNote with CreativeStyle & DRO.
+        let style_off = b.append(b"Standard\0");
+        let mn_off = b.write_ifd(vec![
+            (0xb020, 2, 9, style_off),
+            (0xb025, 4, 1, 3),
+        ]);
+
+        // ExifIFD
+        let exp_off = b.append(&TiffBuilder::u32_bytes(&[1, 250]));
+        let fnum_off = b.append(&TiffBuilder::u32_bytes(&[35, 10]));
+        let fl_off = b.append(&TiffBuilder::u32_bytes(&[16, 1]));
+        let lens_off = b.append(b"E PZ 16-50mm F3.5-5.6 OSS\0");
+        let exif_off = b.write_ifd(vec![
+            (0x829a, 5, 1, exp_off),
+            (0x829d, 5, 1, fnum_off),
+            (0x8827, 3, 1, 800),
+            (0x920a, 5, 1, fl_off),
+            (0x927c, 7, 64, mn_off),
+            (0xa434, 2, 26, lens_off),
+        ]);
+
+        // Build ARW2 compressed strip (width * height bytes) with varying RGB gradients.
+        let strip_len = usize::from(width) * usize::from(height);
+        let mut strip = vec![0u8; strip_len];
+        for row in 0..usize::from(height) {
+            let mut pos = row * usize::from(width);
+            let blocks = usize::from(width) / 16;
+            for blk in 0..blocks {
+                let base = (220 + ((row * 17 + blk * 91) % 1000)) as u16;
+                let span = (200 + ((row * 29 + blk * 53) % 600)) as u16;
+                let min_v = base.min(1800);
+                let max_v = (min_v + span).min(2047);
+                let diff = u32::from(max_v - min_v);
+                let mut sh = 0u32;
+                while sh < 4 && (0x80u32 << sh) <= diff {
+                    sh += 1;
+                }
+                let mut bits: u128 = 0;
+                bits |= u128::from(max_v & 0x7ff);
+                bits |= u128::from(min_v & 0x7ff) << 11;
+                bits |= 0u128 << 22; // imax = 0
+                bits |= 1u128 << 26; // imin = 1
+                let mut boff = 30u32;
+                for i in 2..16usize {
+                    let pct = ((i * 37 + row * 11 + blk * 19) % 100) as u32;
+                    let target = min_v + ((pct * u32::from(max_v - min_v)) / 100) as u16;
+                    let d = (u32::from(target.saturating_sub(min_v)) >> sh).min(0x7f);
+                    bits |= u128::from(d) << boff;
+                    boff += 7;
+                }
+                strip[pos..pos + 16].copy_from_slice(&bits.to_le_bytes());
+                pos += 16;
+            }
+        }
+        let strip_off = b.append(&strip);
+
+        // SubIFD with ARW2 params + optical lens curves.
+        let tc_off = b.append(&TiffBuilder::u16_bytes(&[8000, 10400, 12900, 14100]));
+        let bl_off = b.append(&TiffBuilder::u16_bytes(&[512, 512, 512, 512]));
+        let wb_off = b.append(&TiffBuilder::u16_bytes(&[2956, 1024, 1024, 1972]));
+        let cfa_val = u32::from_le_bytes([0, 1, 1, 2]);
+        let co_off = b.append(&TiffBuilder::u32_bytes(&[0, 0]));
+        let cs_off = b.append(&TiffBuilder::u32_bytes(&[u32::from(width), u32::from(height)]));
+        let vig_knots: Vec<i16> = vec![11, 0, 64, 256, 640, 1280, 2112, 3456, 5504, 8192, 11392, 15168];
+        let ca_knots: Vec<i16> = vec![
+            22, 128, 0, 0, 0, 128, 256, 512, 896, 1152, 1536, 1920,
+            1280, 1408, 1408, 1408, 1280, 896, 512, 256, 0, -384, -1024,
+        ];
+        let dist_knots: Vec<i16> = vec![11, 79, -7, -129, -273, -453, -654, -891, -1136, -1402, -1660, -1933];
+        let vig_off = b.append(&TiffBuilder::i16_bytes(&vig_knots));
+        let ca_off = b.append(&TiffBuilder::i16_bytes(&ca_knots));
+        let dist_off = b.append(&TiffBuilder::i16_bytes(&dist_knots));
+
+        let sub_off = b.write_ifd(vec![
+            (0x0100, 3, 1, u32::from(width)),
+            (0x0101, 3, 1, u32::from(height)),
+            (0x0102, 3, 1, 14),
+            (0x0103, 3, 1, 32767),
+            (0x0111, 4, 1, strip_off),
+            (0x0117, 4, 1, strip_len as u32),
+            (0x7010, 3, 4, tc_off),
+            (0x7032, 8, vig_knots.len() as u32, vig_off),
+            (0x7035, 8, ca_knots.len() as u32, ca_off),
+            (0x7037, 8, dist_knots.len() as u32, dist_off),
+            (0x7310, 3, 4, bl_off),
+            (0x7313, 8, 4, wb_off),
+            (0x828e, 1, 4, cfa_val),
+            (0xc61d, 3, 1, 16383),
+            (0xc61f, 4, 2, co_off),
+            (0xc620, 4, 2, cs_off),
+        ]);
+
+        // IFD0
+        let make_off = b.append(b"SONY\0");
+        let model_off = b.append(b"ILCE-6400\0");
+        let sw_off = b.append(b"ILCE-6400 v2.00\0");
+        let artist_off = b.append(b"Test\0");
+        let ifd0_off = b.write_ifd(vec![
+            (0x010f, 2, 5, make_off),
+            (0x0110, 2, 10, model_off),
+            (0x0112, 3, 1, u32::from(orientation)),
+            (0x0131, 2, 16, sw_off),
+            (0x013b, 2, 5, artist_off),
+            (0x014a, 4, 1, sub_off),
+            (0x8769, 4, 1, exif_off),
+            (0xc634, 1, 4, sr2_sub_off),
+        ]);
+        b.buf[4..8].copy_from_slice(&ifd0_off.to_le_bytes());
+        b.buf
+    }
+
+    #[test]
+    fn parses_synthetic_arw2_and_decrypts_sr2_profiles() {
+        let bytes = build_synthetic_arw2_bytes(64, 64, 1);
+        let m = ArwMetadata::parse_bytes(&bytes).expect("parse synthetic ARW2");
+        assert_eq!(m.make, "SONY");
+        assert_eq!(m.model, "ILCE-6400");
+        assert_eq!(m.lens_model, "E PZ 16-50mm F3.5-5.6 OSS");
+        assert_eq!(m.iso, Some(800));
+        assert_eq!(m.exposure_time, "1/250");
+        assert_eq!(m.f_number, "f/3.5");
+        assert_eq!(m.compression, 32767);
+        assert_eq!((m.raw_width, m.raw_height), (64, 64));
+
+        let prof = &m.raw_profile;
+        assert_eq!(
+            prof.color_matrix,
+            Some([1280, -211, -12, 64, 1151, -159, 31, -259, 1284])
+        );
+        assert_eq!(prof.wb_presets.len(), 6);
+        let lut = prof.tone_lut.as_ref().expect("synthetic tone LUT");
+        assert_eq!(lut.input.len(), 16);
+        assert_eq!(lut.output.len(), 16);
+        assert_eq!(prof.lens_profile.vignetting_knots.len(), 11);
+        assert_eq!(prof.lens_profile.distortion_knots.len(), 11);
+        assert_eq!(prof.lens_profile.ca_red_knots.len(), 11);
+        assert_eq!(prof.lens_profile.ca_blue_knots.len(), 11);
+        assert_eq!(prof.creative_style.as_deref(), Some("Standard"));
+        assert_eq!(prof.dro_mode, Some(3));
+    }
 
     #[test]
     fn orientation_rotation_swaps_dimensions_and_corners() {

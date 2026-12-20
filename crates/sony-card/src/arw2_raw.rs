@@ -559,6 +559,89 @@ mod tests {
     use crate::arw::RgbHistogram;
 
     #[test]
+    fn decodes_synthetic_arw2_and_applies_color_lens_and_wb_profiles() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sony_card_synth_arw2_{}.ARW",
+            std::process::id()
+        ));
+        let bytes = crate::arw::tests::build_synthetic_arw2_bytes(64, 64, 1);
+        std::fs::write(&tmp, &bytes).expect("write synthetic ARW2");
+        let meta = ArwMetadata::open(&tmp).expect("open synthetic ARW2");
+
+        let full = decode_arw2_with_options(&tmp, &meta, 1, RawDevelopOptions::default())
+            .expect("decode default");
+        let no_color = decode_arw2_with_options(
+            &tmp,
+            &meta,
+            1,
+            RawDevelopOptions {
+                apply_sony_color_profile: false,
+                ..Default::default()
+            },
+        )
+        .expect("decode no color");
+        let no_lens = decode_arw2_with_options(
+            &tmp,
+            &meta,
+            1,
+            RawDevelopOptions {
+                apply_lens_profile: false,
+                ..Default::default()
+            },
+        )
+        .expect("decode no lens");
+        let tungsten = decode_arw2_with_options(
+            &tmp,
+            &meta,
+            1,
+            RawDevelopOptions {
+                wb_preset: WbPresetChoice::Tungsten,
+                ..Default::default()
+            },
+        )
+        .expect("decode tungsten");
+
+        assert_eq!((full.width, full.height), (32, 32));
+        assert_ne!(full.pixels, no_color.pixels);
+        assert_ne!(full.pixels, no_lens.pixels);
+        assert_ne!(full.pixels, tungsten.pixels);
+        let hist = RgbHistogram::from_rgba(&full.pixels);
+        assert!(hist.r.iter().filter(|&&c| c > 0).count() > 20);
+        assert!(hist.g.iter().filter(|&&c| c > 0).count() > 20);
+        assert!(hist.b.iter().filter(|&&c| c > 0).count() > 20);
+
+        let corner_luma = |img: &DecodedRgba| -> f64 {
+            let mut sum = 0.0;
+            let mut n = 0u64;
+            for y in 0..4usize {
+                for x in 0..4usize {
+                    let i = (y * img.width as usize + x) * 4;
+                    sum += 0.299 * f64::from(img.pixels[i])
+                        + 0.587 * f64::from(img.pixels[i + 1])
+                        + 0.114 * f64::from(img.pixels[i + 2]);
+                    n += 1;
+                }
+            }
+            sum / n as f64
+        };
+        assert!(
+            corner_luma(&full) > corner_luma(&no_lens),
+            "expected vignetting correction to brighten corner: on={:.2} off={:.2}",
+            corner_luma(&full),
+            corner_luma(&no_lens)
+        );
+
+        // Orientation 8 swaps non-square 96x64 sensor -> half-size 48x32 -> oriented 32x48.
+        let p_bytes = crate::arw::tests::build_synthetic_arw2_bytes(96, 64, 8);
+        std::fs::write(&tmp, &p_bytes).expect("write portrait ARW2");
+        let p_meta = ArwMetadata::open(&tmp).expect("open portrait ARW2");
+        let p_img = decode_arw2_to_rgba(&tmp, &p_meta, 1).expect("decode portrait ARW2");
+        assert_eq!((p_img.width, p_img.height), (32, 48));
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
     fn decodes_real_card_arw2_raw_to_valid_rgb() {
         let p = Path::new(r"D:\DCIM\100MSDCF\ISA07532.ARW");
         if !p.exists() {
