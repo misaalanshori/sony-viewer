@@ -1,307 +1,265 @@
 # Sony Image DB Viewer — State Machine Audit & Invariants
 
-> **Baseline audited:** `HEAD` at `ade9c5d` (`crates/sony-db-viewer`)
-> **Status:** Pre-fix audit documented below. Each issue will be updated to **Resolved** with its fix commit and regression tests as patches land.
+> **Initial baseline audited:** `HEAD` at `ade9c5d` (`crates/sony-db-viewer`)
+> **Status:** **All 5 prioritized issues resolved** with deterministic offline regression tests and updated invariants below.
 
 ## 1. Overview
 
-`sony-db-viewer` coordinates UI navigation, gallery filtering, asynchronous disk scanning, background image decoding, external video playback + FFmpeg remuxing, touchpad/touchscreen gestures, and raw hex inspection across a single `AppState` struct (`crates/sony-db-viewer/src/state.rs:217-279`) driven by:
+`sony-db-viewer` coordinates UI navigation, gallery filtering, asynchronous disk scanning, background image decoding, external video playback + FFmpeg remuxing, touchpad/touchscreen gestures, and raw hex inspection across a single `AppState` struct (`crates/sony-db-viewer/src/state.rs`) driven by:
 
-- **UI events** (`views/*.rs` button/list/gesture handlers, `main.rs:94-134` `on_key`)
-- **Periodic polling** (`main.rs:71-92` `poll`, waking every 50 ms while work is active)
-- **Unordered multi-threaded background messages** (`BgMessage` via `std::sync::mpsc`, `state.rs:129-149`)
+- **UI events** (`views/*.rs` button/list/gesture handlers, `main.rs` `on_key`)
+- **Periodic polling** (`main.rs` `poll`, waking every 50 ms while work is active)
+- **Unordered multi-threaded background messages** (`BgMessage` via `std::sync::mpsc`, `state.rs`)
 
-This document inventories **4 explicit** and **9 implicit** state machines, specifies their intended invariants and transition tables, documents **confirmed reachable invalid states and illegal transitions** (including concurrency, out-of-order delivery, cross-card collisions, and retry dead-ends), and prioritizes fixes into 5 grouped issues.
+This document inventories **5 explicit** (including `VideoRemuxState`, promoted from implicit booleans/strings) and **8 implicit** state machines, specifies their verified post-fix invariants and transition tables, preserves the pre-fix confirmed findings with exact evidence, and records every resolution and regression test.
 
 ---
 
 ## 2. Explicit State Machines
 
 ### 2.1 Navigation (`NavSection`)
-- **Source:** `state.rs:12-41`
+- **Source:** `state.rs` (`NavSection`, `AppState::set_nav`)
 - **State variable:** `AppState::nav: NavSection`
 - **States:** `Home | Overview | Gallery | Viewer | DbInp | DbPrv | DbInt | DbM4Root | DbAvchd | HexViewer`
-- **Intended invariants:**
-  1. `nav == Home` with `card == None` renders the standalone welcome screen without `SplitView` toolbar/sidebar (`views/mod.rs:85-95`).
-  2. Leaving `Viewer` must pause/tear down any active video player so audio and 50 ms poll wakeups stop immediately. *(Violated — see Issue 2.)*
-  3. Any `error_banner` produced by a failed card open must be visible regardless of `nav`. *(Violated — see Issue 1.)*
+- **Invariants (enforced):**
+  1. `nav == Home` with `card == None` renders the standalone welcome screen without `SplitView` toolbar/sidebar (`views/mod.rs`).
+  2. Leaving `Viewer` via `set_nav(target)` where `target != Viewer` calls `stop_video_player()`, pausing playback and resetting all video runtime fields so audio and 50 ms poll wakeups stop immediately.
+  3. Any `error_banner` produced by a failed card open is visible regardless of `nav`: `Home` renders it inside the hero card (`views/home.rs`), and all non-Home views render the dismissible `global-error-banner` (`btn-dismiss-error`, `views/mod.rs`).
 
 | Event / Trigger | From | Guard | To | Side Effects |
 | --- | --- | --- | --- | --- |
-| `AppState::new` | *(init)* | — | `Home` | `card = None` or sync load |
-| CLI `--view=<name>` (`main.rs:22-35`) | `Home` | valid view name | matching `NavSection` | None (even if `card == None`) |
-| `apply_loaded_card` (`state.rs:419-424`) | any | `!card.assets.is_empty()` | `Gallery` | `selected_asset_idx = Some(0)` |
-| `apply_loaded_card` (`state.rs:422-424`) | `Home` | `card.assets.is_empty()` | `Overview` | — |
-| `close_card` (`state.rs:1143`) | any | — | `Home` | clears session state |
-| Sidebar row click (`views/mod.rs:152`) | any | — | `target` | *(bug: does not stop video)* |
-| Gallery card click (selected) / double-press (`views/gallery.rs:227-236`) | `Gallery` | — | `Viewer` | selects `idx` *(bug: does not reset zoom/pan/video)* |
-| Home "Resume Card" (`views/home.rs:174-180`) | `Home` | card loaded | `Gallery` (if assets) else `Overview` | — |
-| `jump_to_inp_record` (`state.rs:991-994`) | any | — | `DbInp` | sets `selected_inp_id` *(bug: doesn't clear conflicting filter)* |
-| `jump_to_prv_entry` (`state.rs:996-999`) | any | — | `DbPrv` | sets `selected_prv_idx` |
-| `open_hex_file` (`state.rs:615-630`) | any | — | `HexViewer` | reads slice |
-| Inspector "Open Lightbox / Play Video" (`views/inspector.rs:71`) | any | asset selected | `Viewer` | — |
-| Viewer "← Gallery" / "Back to Gallery" (`views/viewer.rs:27, 58`) | `Viewer` | — | `Gallery` | *(bug: does not stop video)* |
+| `AppState::new` | *(init)* | — | `Home` | sync loads `Some(p)` if provided (errors on missing/non-dir root) |
+| CLI `--view=<name>` (`main.rs`) | `Home` | valid view name | matching `NavSection` | — |
+| `apply_loaded_card` | any | `!card.assets.is_empty()` | `Gallery` | `selected_asset_idx = Some(0)` |
+| `apply_loaded_card` | `Home \| Viewer` | `card.assets.is_empty()` | `Overview` | — |
+| `close_card` | any | — | `Home` | increments `card_gen`, calls `clear_card_session_state()` |
+| Sidebar row click (`views/mod.rs`) | any | — | `target` | `set_nav(target)` stops video if leaving `Viewer` |
+| Gallery card click (selected) / double-press (`views/gallery.rs`) | `Gallery` | — | `Viewer` | `select_asset_idx(idx)` + `set_nav(Viewer)` |
+| Home "Resume Card" (`views/home.rs`) | `Home` | card loaded | `Gallery` (if assets) else `Overview` | `set_nav(...)` |
+| `jump_to_inp_record` (`state.rs`) | any | — | `DbInp` | clears conflicting `inp_type_filter`, sets `selected_inp_id`, `set_nav(DbInp)` |
+| `jump_to_prv_entry` (`state.rs`) | any | — | `DbPrv` | sets `selected_prv_idx`, `set_nav(DbPrv)` |
+| `open_hex_file` (`state.rs`) | any | — | `HexViewer` | reads slice (clamps offset within file size), `set_nav(HexViewer)` |
+| Inspector "Open Lightbox / Play Video" (`views/inspector.rs`) | any | asset selected | `Viewer` | `set_nav(Viewer)` |
+| Viewer "← Gallery" / "Back to Gallery" (`views/viewer.rs`) | `Viewer` | — | `Gallery` | `set_nav(Gallery)` stops video |
 
 ---
 
 ### 2.2 Gallery Filter & Sort (`MediaFilter`, `SortOrder`)
-- **Source:** `state.rs:43-81`, `views/gallery.rs:23-128`
+- **Source:** `state.rs`, `views/gallery.rs`
 - **State variables:** `media_filter: MediaFilter`, `sort_order: SortOrder`, `lens_filter: Option<String>`, `search: TextEdit`
 - **States:**
   - `MediaFilter`: `All | Stills | Video | HasFaces | DeletedJpg`
   - `SortOrder`: `DisplayIndex → Timestamp → Filename → SizeDesc → IsoDesc → DisplayIndex` (cyclic via `next()`)
-- **Intended invariants:**
-  1. Changing/closing cards resets `lens_filter` (and `close_card` resets `media_filter` and `search`).
+- **Invariants (enforced):**
+  1. `clear_card_session_state()` (called on both `close_card` and `load_card_sync_or_async`) resets `media_filter = All`, `lens_filter = None`, and `search = ""`.
   2. `filtered_asset_indices()` always returns in-bounds indices `< card.assets.len()`.
 
 | Event / Trigger | From | Guard | To | Side Effects |
 | --- | --- | --- | --- | --- |
-| Filter button (`views/gallery.rs:32`) | any `MediaFilter` | — | selected `MediaFilter` | — |
-| Sort button (`views/gallery.rs:85`) | `s` | — | `s.next()` | cyclic |
-| Lens pill (`views/gallery.rs:107, 121`) | any | — | `None` or `Some(lens)` | — |
-| `close_card` (`state.rs:1112-1114`) | any | — | `All`, `lens = None`, `search = ""` | — |
+| Filter button (`views/gallery.rs`) | any `MediaFilter` | — | selected `MediaFilter` | — |
+| Sort button (`views/gallery.rs`) | `s` | — | `s.next()` | cyclic |
+| Lens pill (`views/gallery.rs`) | any | — | `None` or `Some(lens)` | — |
+| `clear_card_session_state()` | any | — | `All`, `lens = None`, `search = ""` | — |
 
 ---
 
 ### 2.3 Lightbox Decode Mode & RAW Develop Profile (`DecodeMode`, `RawDevelopOptions`)
-- **Source:** `state.rs:83-87, 245-246, 749-759`, `main.rs:102-120`, `views/viewer.rs:89-108`
+- **Source:** `state.rs`, `main.rs`, `views/viewer.rs`
 - **State variables:** `decode_mode: DecodeMode`, `raw_opts: RawDevelopOptions` (`apply_sony_color_profile`, `apply_lens_profile`, `wb_preset: WbPresetChoice`)
 - **States:** `EmbeddedPreview | Arw2Raw14Bit`
-- **Intended invariants:**
+- **Invariants (enforced):**
   1. Every distinct `(decode_mode, raw_opts)` combination produces a distinct `preview_cache_key`.
-  2. The displayed RGB histogram in Inspector must correspond to the active `preview_cache_key` (falling back to thumbnail histogram when no preview is decoded yet). *(Violated — see Issue 3.)*
+  2. `active_histogram(asset_id)` returns the histogram stored inside `previews[preview_cache_key(asset_id)]`, falling back to `histograms[asset_id]` (thumbnail-level histogram) when the active preview key is not yet decoded.
 
 | Event / Trigger | From | Guard | To | Side Effects |
 | --- | --- | --- | --- | --- |
-| `R` key / Decode toggle (`main.rs:102-108`, `views/viewer.rs:100-105`) | `EmbeddedPreview` ↔ `Arw2Raw14Bit` | — | toggled mode | `ensure_selected_preview()` (on key) / next `poll` (on button) |
-| `C` key / color button (`main.rs:109-112`) | `Arw2Raw14Bit` | in RAW mode | flips `apply_sony_color_profile` | requests preview for new key |
-| `L` key / lens button (`main.rs:113-116`) | `Arw2Raw14Bit` | in RAW mode | flips `apply_lens_profile` | requests preview for new key |
-| `W` key / WB button (`main.rs:117-120`) | `Arw2Raw14Bit` | in RAW mode | `wb_preset.next()` | requests preview for new key |
+| `R` key / Decode toggle | `EmbeddedPreview` ↔ `Arw2Raw14Bit` | — | toggled mode | `ensure_selected_preview()` |
+| `C` key / color button | `Arw2Raw14Bit` | in RAW mode | flips `apply_sony_color_profile` | requests preview for new key |
+| `L` key / lens button | `Arw2Raw14Bit` | in RAW mode | flips `apply_lens_profile` | requests preview for new key |
+| `W` key / WB button | `Arw2Raw14Bit` | in RAW mode | `wb_preset.next()` | requests preview for new key |
 
 ---
 
-### 2.4 External Video Player State (`rune::PlayerState`)
-- **Source:** `views/viewer.rs:543-570`, `state.rs:850-856, 979-986`
+### 2.4 Video Remux State (`VideoRemuxState`, promoted from implicit fields)
+- **Source:** `state.rs` (`VideoRemuxState`, `video_remux_seq`, `remux_temp_path`, `retry_video_remux`)
+- **States:** `Idle | Remuxing { req_id: u64 } | Remuxed { note: String } | Failed { error: String }`
+- **Invariants (enforced):**
+  1. Every remux spawn increments `video_remux_seq` and embeds `(card_gen, req_id, asset_id)` in `BgMessage::VideoRemuxed`.
+  2. `drain_bg()` accepts `BgMessage::VideoRemuxed` **only** when `card_gen == self.card_gen && nav == NavSection::Viewer && video_asset_id == Some(asset_id) && video_remux_state == Remuxing { req_id }`. Stale messages are dropped without altering `video_remux_state`.
+  3. Temp output path `remux_temp_path(src_path, stem)` hashes `(canonical_path, file_size, mtime_nanos)` with 64-bit FNV-1a (eliminating cross-card `C0001` collisions) and writes atomically via `.part.{pid}.{req_id}.mp4` → rename.
+  4. `Failed` exposes an explicit retry transition via `retry_video_remux()` (`btn-retry-remux` in `views/viewer.rs`).
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Remuxing: PlayerState::Failed(_)
+    Remuxing --> Remuxed: VideoRemuxed(Ok) [card_gen, req_id, asset_id, Viewer match]
+    Remuxing --> Failed: VideoRemuxed(Err) [card_gen, req_id, asset_id, Viewer match]
+    Remuxing --> Remuxing: stale VideoRemuxed [ignored]
+    Failed --> Remuxing: retry_video_remux()
+    Remuxing --> Idle: stop_video_player() / set_nav(!Viewer) / select other asset
+    Remuxed --> Idle: stop_video_player() / set_nav(!Viewer) / select other asset
+```
+
+---
+
+### 2.5 External Video Player State (`rune::PlayerState`)
+- **Source:** `views/viewer.rs`, `state.rs`
 - **States (external):** `Idle | Loading | Playing | Ready | Ended | Failed(String)`
 - **Observed transitions:**
-  - `PlayerState::Failed(_)` triggers fallback FFmpeg audio remux (intended once per asset attempt, but currently guarded by stringly-typed `video_remuxed_note.is_none()` — see Issue 2).
+  - `PlayerState::Failed(_)` while `video_remux_state == VideoRemuxState::Idle` triggers `start_video_remux(...)`.
+  - `Space` key in `main.rs` toggles play/pause only when `selected_asset()` is a video and `video_asset_id == Some(asset.id)`.
 
 ---
 
 ## 3. Implicit State Machines
 
 ### 3.1 Card Session Lifecycle
-- **Source:** `state.rs:221-229, 282-441, 1006-1013, 1106-1145`, `main.rs:71-75`
-- **State variables:** `(card_path, card, loading_card, error_banner, nav)` + async `BgMessage::CardLoaded`
-- **Logical states:** `Empty | Loading(path) | Loaded(card) | Error(msg)`
+- **Source:** `state.rs` (`card_gen`, `card_path`, `card`, `loading_card`, `error_banner`, `clear_card_session_state`, `load_card_sync_or_async`, `close_card`)
+- **Logical states:** `Empty | Loading(card_gen, path) | Loaded(card_gen, card) | Error(msg)`
 
 ```mermaid
 stateDiagram-v2
     [*] --> Empty
-    Empty --> Loading: load_card_async(path)
-    Empty --> Loaded: load_card_sync(Ok)
-    Empty --> Error: load_card_sync(Err)
-    Loading --> Loaded: CardLoaded(Ok)
-    Loading --> Error: CardLoaded(Err)
-    Loaded --> Loading: load_card_async(B) [BUG: card A NOT cleared!]
-    Loaded --> Empty: close_card()
-    Loading --> Loaded: stale CardLoaded(A) [BUG: resurrects after close/B!]
-    Error --> Loading: load_card_async(C)
-    Error --> Empty: close_card()
+    Empty --> Loading: load_card_async(path) [card_gen += 1]
+    Empty --> Loaded: load_card_sync(Ok) [card_gen += 1]
+    Empty --> Error: load_card_sync(Err) [card_gen += 1, card_path = None]
+    Loading --> Loaded: CardLoaded(Ok) [card_gen matches]
+    Loading --> Error: CardLoaded(Err) [card_gen matches, card_path = None]
+    Loading --> Loading: stale CardLoaded [card_gen mismatch -> ignored]
+    Loaded --> Loading: load_card_async(B) [card_gen += 1, clears A first]
+    Loaded --> Empty: close_card() [card_gen += 1, clears all]
+    Error --> Loading: load_card_async(C) [card_gen += 1]
+    Error --> Empty: close_card() [card_gen += 1]
 ```
 
-- **Intended invariants:**
-  1. `loading_card == true` ⇒ `card.is_none()` and `card_path.is_some()`. *(Violated — `load_card_sync_or_async` leaves old `self.card` populated!)*
-  2. `card.is_none()` ⇒ all per-card caches, video state, hex state, and `selected_asset_idx` are empty/none. *(Violated — stale `BgMessage`s arrive after `close_card()`.)*
-  3. `card.is_some()` ⇒ `card_path == Some(card.root)`. *(Violated when opening Card B asynchronously or failing to open Card B while Card A is loaded!)*
-  4. An async `CardLoaded` / `ThumbLoaded` / `PreviewLoaded` / `VideoRemuxed` only mutates state if it belongs to the active card session generation. *(Violated — no `card_gen` exists!)*
-  5. `AppState::new(Some(nonexistent))` either reports an error with `card_path = None` or does not retain a phantom `card_path`. *(Violated at `state.rs:289, 343-347`.)*
-
-| Event / Trigger | From | Guard | To | Side Effects / Bug |
-| --- | --- | --- | --- | --- |
-| `AppState::new(Some(missing))` | *(init)* | `!p.exists()` | `card_path=Some(missing), card=None, err=None` | **BUG:** phantom `card_path`, no error |
-| `load_card_sync_or_async(B, true)` | `Loaded(A)` | — | `card_path=Some(B), card=Some(A), loading=true` | **BUG:** split-brain; `poll` keeps spawning thumbs for A |
-| `load_card_sync_or_async(B, false)` fails | `Loaded(A)` | `Err(e)` | `card_path=Some(B), card=Some(A), err=Some(e)` | **BUG:** A stays alive with B's path & error |
-| `BgMessage::CardLoaded { A, Ok }` | `Empty` or `Loaded(B)` | *(none!)* | `Loaded(A)` | **BUG:** resurrects closed card or overwrites B |
-| `BgMessage::CardLoaded { A, Err }` | `Loading(B)` or `Loaded(B)` | *(none!)* | `loading=false, err=Some(A's err)` | **BUG:** cancels B's loading indicator & injects A's error |
-| `close_card()` | any | — | `Empty`, `nav=Home` | *(bug: does not invalidate in-flight threads or reset `gallery_pinch_accum`)* |
+- **Invariants (enforced):**
+  1. `loading_card == true` ⇒ `card.is_none()` and `card_path.is_some()`.
+  2. `card.is_none()` ⇒ all per-card caches, video state, hex state, `selected_asset_idx`, and `gallery_pinch_accum` are empty/reset.
+  3. `card.is_some()` ⇒ `card_path == Some(card.root)`.
+  4. `CardLoaded`, `ThumbLoaded`, `PreviewLoaded`, and `VideoRemuxed` are ignored if `card_gen != self.card_gen`.
+  5. `SonyCard::open(root)` verifies `std::fs::metadata(root)?.is_dir()`, returning `Err` for missing paths or non-directory files.
 
 ---
 
 ### 3.2 Thumbnail Background Loader & Cache
-- **Source:** `state.rs:239-243, 539-613, 1014-1033`
-- **State variables:** per-`asset_id` sets/maps: `(thumbs, arw_metas, histograms, pending_thumbs, failed_thumbs)`
+- **Source:** `state.rs` (`thumbs`, `arw_metas`, `histograms`, `pending_thumbs`, `failed_thumbs`, `retry_failed_thumbs`)
 - **Per-asset states:** `NotLoaded | Pending | Loaded | Failed`
-- **Intended invariants:**
-  1. Sets `thumbs`, `pending_thumbs`, and `failed_thumbs` are pairwise disjoint per `asset_id`.
-  2. Messages belong strictly to the active `card_gen` (Sony cards reuse IDs like `still-ISA07532`, `vid-C0001`). *(Violated — see Issue 1.)*
-  3. `Failed` must have a retry transition instead of being permanently stuck until card reopen. *(Violated — see Issue 3.)*
+- **Invariants (enforced):**
+  1. `thumbs`, `pending_thumbs`, and `failed_thumbs` are pairwise disjoint per `asset_id`.
+  2. `ThumbLoaded` is ignored unless `card_gen == self.card_gen && self.card.is_some()`.
+  3. `Failed` exposes a user-facing retry transition via `retry_failed_thumbs()` (`btn-retry-thumbs` in `views/gallery.rs`).
 
 ```mermaid
 stateDiagram-v2
     [*] --> NotLoaded
     NotLoaded --> Pending: request_missing_thumbs()
-    Pending --> Loaded: ThumbLoaded(Some pixels)
-    Pending --> Failed: ThumbLoaded(None)
-    Failed --> Failed: request_missing_thumbs() [stuck — no retry!]
+    Pending --> Loaded: ThumbLoaded(Some pixels) [card_gen matches]
+    Pending --> Failed: ThumbLoaded(None) [card_gen matches]
+    Failed --> NotLoaded: retry_failed_thumbs()
 ```
-
-| Event / Trigger | From | Guard | To | Side Effects / Bug |
-| --- | --- | --- | --- | --- |
-| `request_missing_thumbs()` | `NotLoaded` | `pending.len() < 6` (batch cap 8) | `Pending` | spawns thread |
-| `ThumbLoaded(Some)` | `Pending` (or *any*!) | *(no `card_gen` check!)* | `Loaded` | **BUG:** poisons new card or closed state |
-| `ThumbLoaded(None)` | `Pending` (or *any*!) | *(no `card_gen` check!)* | `Failed` | **BUG:** permanent stuck state; no retry |
 
 ---
 
 ### 3.3 Preview / 14-bit RAW Decode Loader & Cache
-- **Source:** `state.rs:253-255, 749-840, 1034-1049`, `views/viewer.rs:39-44, 232-253`
-- **State variables:** per-`key` maps/sets: `(previews, pending_previews, preview_errors)` plus shared per-`asset_id` `histograms`
-- **Per-key states:** `NotLoaded | Pending | Loaded | Failed`
+- **Source:** `state.rs` (`CachedPreview`, `previews`, `pending_previews`, `preview_errors`, `active_histogram`, `retry_selected_preview`)
+- **Per-key states:** `NotLoaded | Pending | Loaded(CachedPreview) | Failed(err)`
+- **Invariants (enforced):**
+  1. `previews`, `pending_previews`, and `preview_errors` are pairwise disjoint per `key`.
+  2. `PreviewLoaded` is ignored unless `card_gen == self.card_gen && self.card.is_some()`.
+  3. Each `CachedPreview` stores its own `RgbHistogram`; `PreviewLoaded` never overwrites `self.histograms[asset_id]`.
+  4. `Failed` exposes a user-facing retry transition via `retry_selected_preview()` (`btn-retry-preview` in `views/viewer.rs`).
 
 ```mermaid
 stateDiagram-v2
     [*] --> NotLoaded
     NotLoaded --> Pending: ensure_selected_preview()
-    Pending --> Loaded: PreviewLoaded(Ok)
-    Pending --> Failed: PreviewLoaded(Err)
-    Failed --> Failed: ensure_selected_preview() [stuck — no retry!]
+    Pending --> Loaded: PreviewLoaded(Ok) [card_gen matches]
+    Pending --> Failed: PreviewLoaded(Err) [card_gen matches]
+    Failed --> Pending: retry_selected_preview()
 ```
 
-- **Intended invariants:**
-  1. `previews`, `pending_previews`, and `preview_errors` are pairwise disjoint per `key`.
-  2. `PreviewLoaded` only inserts for the active `card_gen` and `card.is_some()`. *(Violated — Issue 1.)*
-  3. Inspector histogram always reflects the currently selected `preview_cache_key` (or thumbnail fallback). *(Violated — Issue 3.)*
-  4. `Failed` exposes a user-facing Retry transition. *(Violated — Issue 3.)*
+---
 
-| Event / Trigger | From | Guard | To | Side Effects / Bug |
-| --- | --- | --- | --- | --- |
-| `ensure_selected_preview()` | `NotLoaded` | still photo with `raw_path` | `Pending` | spawns decode thread |
-| `PreviewLoaded(Ok)` | `Pending` | *(no `card_gen` check!)* | `Loaded` | **BUG:** unconditionally overwrites `histograms[asset_id]` even for stale mode/profile |
-| `PreviewLoaded(Err)` | `Pending` | *(no `card_gen` check!)* | `Failed` | **BUG:** permanently stuck; no Retry button in `viewer.rs:232-238` |
-| Mode switch to cached key | `Loaded` | key already in `previews` | `Loaded` | **BUG:** `histograms[asset_id]` still holds previous mode's histogram |
+### 3.4 Drive Volume Scanner
+- **Source:** `state.rs` (`scanning_drives`, `drive_scan_gen`, `detected_cards`, `BgMessage::DrivesScanned { scan_gen, cards }`)
+- **States:** `Idle | Scanning(drive_scan_gen)`
+- **Invariants (enforced):**
+  1. Both `scan_detected_cards_async()` and `scan_detected_cards_sync()` increment `drive_scan_gen`.
+  2. `drain_bg()` ignores `DrivesScanned` unless `scan_gen == self.drive_scan_gen`.
 
 ---
 
-### 3.4 Video Player & FFmpeg Audio Remux Lifecycle
-- **Source:** `state.rs:257-264, 842-989, 1054-1079`, `main.rs:76-88, 122-129`, `views/viewer.rs:530-620`
-- **State variables:** `video_asset_id`, `video_player`, `video_filmstrip`, `video_remuxing: bool`, `video_remuxed_note: Option<String>`, `video_last_time`, `video_rtmd_sample`, `video_rtmd_frame`
-- **Implicit remux states:**
-  - `Idle`: `!video_remuxing && video_remuxed_note.is_none()`
-  - `Remuxing`: `video_remuxing == true`
-  - `Done/Failed`: `!video_remuxing && video_remuxed_note.is_some()` *(conflates UI status text with control state!)*
-
-```mermaid
-stateDiagram-v2
-    [*] --> Idle
-    Idle --> Remuxing: PlayerState::Failed(_)
-    Remuxing --> DoneOrFailed: VideoRemuxed(match)
-    Remuxing --> Idle: stale VideoRemuxed(other clip) [BUG: clears flag early!]
-    Idle --> Remuxing: poll spawns DUPLICATE ffmpeg!
-```
-
-- **Intended invariants:**
-  1. Only one active remux per `(card_gen, req_id, asset_id)`; stale messages never clear `Remuxing`. *(Violated at `state.rs:1055`!)*
-  2. Remux output temp path uniquely identifies the source video across cards (never collides on stem `C0001`), and writes are atomic (`.tmp` → rename). *(Violated at `state.rs:888-909`!)*
-  3. `video_player` is paused and cleared whenever leaving `Viewer` or selecting a non-video asset. *(Violated — zombie playback + `Space` toggles invisible video!)*
-  4. `VideoRemuxed` arriving after leaving `Viewer` must not spawn/play a background player. *(Violated at `state.rs:1056-1067`!)*
-  5. `Failed` remux state is distinct from `Remuxed` and supports explicit retry. *(Violated — stringly-typed `video_remuxed_note`!)*
-
-| Event / Trigger | From | Guard | To | Side Effects / Bug |
-| --- | --- | --- | --- | --- |
-| `ensure_video_player(V)` | no/other video | `video_path.is_some()` | playing `V` | creates `Player`, starts playing |
-| `PlayerState::Failed(_)` | `Idle` | `remuxed_note.is_none()` | `Remuxing` | spawns `ffmpeg` writing `temp_dir/sony_db_viewer_preview_{stem}.mp4` (**collision!**) |
-| `BgMessage::VideoRemuxed(A)` | `Remuxing(B)` | *(no check before line 1055!)* | `video_remuxing = false` | **BUG:** clears B's busy flag; next poll spawns duplicate `ffmpeg` |
-| `BgMessage::VideoRemuxed(A, Ok)` | `nav != Viewer` | `video_asset_id == Some(A)` | creates `Player`, calls `play()` | **BUG:** starts invisible playback in Gallery/Overview |
-| Leave `Viewer` / select still | playing `V` | — | player stays alive! | **BUG:** zombie 50 ms wakeups + `Space` toggles invisible video |
-
----
-
-### 3.5 Drive Volume Scanner
-- **Source:** `state.rs:225-226, 1050-1053, 1085-1104`
-- **State variables:** `scanning_drives: bool`, `detected_cards: Vec<DetectedCard>`
-- **States:** `Idle | Scanning`
-- **Intended invariants:**
-  1. Only the latest scan result (sync or async) may update `detected_cards` and `scanning_drives`. *(Violated — no `drive_scan_gen`!)*
-
-| Event / Trigger | From | Guard | To | Side Effects / Bug |
-| --- | --- | --- | --- | --- |
-| `scan_detected_cards_async()` | `Idle` | `!scanning_drives` | `Scanning` | spawns thread |
-| `scan_detected_cards_sync()` | `Scanning` | — | `Idle` | updates `detected_cards` *(bug: doesn't invalidate in-flight async)* |
-| `BgMessage::DrivesScanned` | any | *(none!)* | `Idle` | **BUG:** stale async overwrites newer sync result |
-
----
-
-### 3.6 Lightbox Zoom / Pan / Swipe Gesture Machine
-- **Source:** `state.rs:248-252, 650-714`, `views/viewer.rs:264-350`
-- **State variables:** `zoom`, `pan`, `lightbox_stage_size`, `lightbox_swipe_accum`, `lightbox_swipe_triggered`
+### 3.5 Lightbox Zoom / Pan / Swipe Gesture Machine
+- **Source:** `state.rs`, `views/viewer.rs`
+- **State variables:** `zoom`, `pan`, `lightbox_stage_size`, `lightbox_swipe_accum`, `lightbox_swipe_triggered`, `lightbox_dragging_pan`
 - **States:** `Fit (zoom == 1.0, pan == (0,0)) | Zoomed (1.0 < zoom <= 6.0, clamped pan)`
-- **Intended invariants:**
+- **Invariants (enforced):**
   1. `zoom == 1.0` ⇒ `pan == (0.0, 0.0)`.
   2. All values finite; `pan` clamped within bounds derived from `zoom` and `lightbox_stage_size`.
-  3. Switching to a different photo (by ANY path: Prev/Next, Gallery click, DB jump, `select_by_stem`) resets view to `Fit` and resets swipe accumulators. *(Violated — only `step_selected_asset` called `lightbox_reset_view()`!)*
-  4. A drag gesture started in `Fit` mode must not apply uninitialized `d.data_xy()` as a pan origin if `zoom` rises above `1.0` mid-drag. *(Violated in `views/viewer.rs:324-340`.)*
+  3. Switching to a different asset via `select_asset_idx` (used by Prev/Next, Gallery, M4ROOT, `select_by_stem`) calls `lightbox_reset_view()` and `stop_video_player()`.
+  4. Drag panning tracks `lightbox_dragging_pan` set on `Phase::Down` only when `zoom > 1.0`, so zooming mid-drag never applies an unseeded `d.data_xy()`.
 
 ---
 
-### 3.7 Gallery Density Pinch Machine
-- **Source:** `state.rs:236-237, 716-733`, `views/gallery.rs:310-320`
+### 3.6 Gallery Density Pinch Machine
+- **Source:** `state.rs`, `views/gallery.rs`
 - **State variables:** `gallery_cols: usize` (clamped `2..=6`), `gallery_pinch_accum: f32`
-- **Intended invariants:**
+- **Invariants (enforced):**
   1. `2 <= gallery_cols <= 6`.
-  2. `gallery_pinch_accum` resets on `GesturePhase::Began`, `GesturePhase::Ended`, `close_card()`, and `load_card_sync_or_async()`. *(Violated on close/reload at `state.rs:351-381, 1106-1145`.)*
+  2. `gallery_pinch_accum` resets on `GesturePhase::Began`, `GesturePhase::Ended`, `close_card()`, and `load_card_sync_or_async()`.
 
 ---
 
-### 3.8 Hex Inspector File & Offset Machine
-- **Source:** `state.rs:270-274, 615-648`, `views/overview.rs:353-448`
+### 3.7 Hex Inspector File & Offset Machine
+- **Source:** `state.rs` (`open_hex_file`, `step_hex_offset`), `views/overview.rs`
 - **State variables:** `hex_file_path`, `hex_file_label`, `hex_offset`, `hex_slice`, `hex_error`
 - **States:** `Empty | Loaded(slice) | Error(msg)`
-- **Intended invariants:**
+- **Invariants (enforced):**
   1. `Loaded` ⇒ `hex_file_path.is_some()` and `hex_error.is_none()`.
-  2. When file is non-empty (`total_size > 0`), `hex_offset < total_size` so view never shows an empty dump silently. *(Violated when `open_hex_file` is called with `offset >= total_size`!)*
+  2. When `total_size > 0` and `offset >= total_size`, `open_hex_file` clamps `hex_offset = total_size.saturating_sub(16) & !15` and re-reads the slice.
   3. `step_hex_offset` without an open file is a no-op.
 
 ---
 
-### 3.9 Cross-Pane Selection & DB Jump State
-- **Source:** `state.rs:230, 266-268, 518-537, 735-747, 991-999`, `views/db_inp.rs:182-191, 453-479`, `views/gallery.rs:226-236`, `views/db_m4root.rs:166-169`
+### 3.8 Cross-Pane Selection & DB Jump State
+- **Source:** `state.rs` (`select_asset_idx`, `jump_to_inp_record`, `jump_to_prv_entry`), `views/db_inp.rs`, `views/gallery.rs`, `views/db_m4root.rs`
 - **State variables:** `selected_asset_idx`, `inp_type_filter`, `selected_inp_id`, `selected_prv_idx`
-- **Intended invariants:**
+- **Invariants (enforced):**
   1. `selected_asset_idx` is always `None` when `card == None`, and `< card.assets.len()` when `Some`.
-  2. Jumping to a specific INP record via `jump_to_inp_record(id)` (or detail link buttons) ensures the record is visible in the filtered list (clears conflicting `inp_type_filter`). *(Violated — `state.rs:991-994` and `views/db_inp.rs:458, 467, 476`.)*
-  3. Selecting a different asset goes through one centralized transition resetting zoom/pan/swipe and stopping any video player. *(Violated across Gallery/M4ROOT/`select_by_stem`.)*
+  2. `jump_to_inp_record(id)` clears a conflicting `inp_type_filter` so the target record is visible in the filtered list; INP detail jump buttons (`RAW #`, `JPG #`, `Faces #`) all route through `jump_to_inp_record`.
+  3. Asset selection changes flow through `select_asset_idx(idx)`, resetting Lightbox view and stopping any active video player.
 
 ---
 
-## 4. Confirmed Reachable Invalid States & Bugs (Prioritized)
+## 4. Confirmed Audit Findings & Issue Tracker
 
 ### Issue 1 — **P0**: Unversioned Card Session Lifecycle, Split-Brain Load State, Cross-Card Cache Poisoning, & Hidden Error Banner
-- **Status:** **Resolved** (Issue 1 commit)
-- **Fix applied:** Added monotonic `card_gen: u64` on `AppState` and session-scoped `BgMessage` variants (`CardLoaded`, `ThumbLoaded`, `PreviewLoaded`, `VideoRemuxed`); extracted `clear_card_session_state()` called by both `load_card_sync_or_async` and `close_card` (pausing any video player, clearing `self.card`, `card_path`, caches, and `gallery_pinch_accum`); cleared `card_path` on open error; routed any `Some(initial_path)` through `load_card_sync_or_async(p, false)` in `AppState::new`; added a shared dismissible `global-error-banner` (`btn-dismiss-error`) in `views/mod.rs` for all non-Home views (removing the duplicate early return in `views/overview.rs`); and fixed `SonyCard::open` (`crates/sony-card/src/card.rs:127`) which previously returned `Ok(empty card)` for nonexistent paths or regular files by checking `std::fs::metadata(root)?.is_dir()`.
+- **Status:** **Resolved** (`e0d7c00`)
+- **Pre-fix evidence (at `ade9c5d`):** Unversioned `CardLoaded`/`ThumbLoaded`/`PreviewLoaded` allowed resurrecting closed cards and cross-card cache poisoning; `load_card_sync_or_async` left old `self.card` alive; `error_banner` was hidden outside `Home`/`Overview`; `AppState::new(Some(nonexistent))` left a phantom `card_path`; and `SonyCard::open` (`crates/sony-card/src/card.rs:127`) returned `Ok(empty card)` for nonexistent paths or regular files.
+- **Fix applied:** Added monotonic `card_gen: u64` on `AppState` and session-scoped `BgMessage` variants; extracted `clear_card_session_state()` called by both `load_card_sync_or_async` and `close_card`; cleared `card_path` on open error; routed any `Some(initial_path)` through `load_card_sync_or_async(p, false)` in `AppState::new`; added shared dismissible `global-error-banner` (`btn-dismiss-error`) in `views/mod.rs` for non-Home views; and added `std::fs::metadata(root)?.is_dir()` check in `SonyCard::open`.
 - **Regression tests:** `rejects_nonexistent_and_non_directory_root` (`sony-card`), `stale_card_loaded_after_close_does_not_resurrect_card`, `out_of_order_card_loaded_does_not_overwrite_newer_card_or_error`, `stale_thumb_and_preview_messages_cannot_poison_new_card_or_closed_state`, `failed_open_clears_old_card_and_shows_error_in_non_home_views`, `app_state_new_with_nonexistent_path_surfaces_error_and_clears_card_path`.
 
 ### Issue 2 — **P0/P1**: Video Player Zombie Playback, Stringly-Typed/Racy FFmpeg Remux State, & Cross-Card Temp Collision
-- **Status:** **Resolved** (Issue 2 commit)
-- **Fix applied:** Replaced `(video_remuxing, video_remuxed_note)` with explicit `VideoRemuxState` (`Idle | Remuxing { req_id } | Remuxed { note } | Failed { error }`) + `video_remux_seq: u64`; added `req_id` to `BgMessage::VideoRemuxed` and guarded `drain_bg()` by `(card_gen, nav == Viewer, video_asset_id, VideoRemuxState::Remuxing { req_id })`; added `stop_video_player()` and `set_nav()` (routing all UI/state navigation transitions through `set_nav` and stopping video when leaving `Viewer` or switching to a still photo); keyed remux temp output via `remux_temp_path()` (64-bit FNV-1a hash of canonical path + file length + mtime nanos) with atomic `.part.{pid}.{req_id}.mp4` → rename; added `retry_video_remux()` and `"Retry Remux"` UI button (`btn-retry-remux`); and gated `Space` playback toggle on the active video asset.
+- **Status:** **Resolved** (`68a1977`)
+- **Pre-fix evidence (at `ade9c5d`):** `self.video_remuxing = false` cleared before checking `video_asset_id`; temp path collided across cards on stem `C0001`; `video_remuxed_note.is_none()` acted as state guard; leaving `Viewer` or selecting a still left `video_player` alive; and `VideoRemuxed(Ok)` started playback while `nav != Viewer`.
+- **Fix applied:** Replaced `(video_remuxing, video_remuxed_note)` with explicit `VideoRemuxState` + `video_remux_seq: u64`; guarded `VideoRemuxed` in `drain_bg()` by `(card_gen, req_id, asset_id, nav == Viewer)`; added `stop_video_player()` and `set_nav()` across all views/state/main; keyed temp output via `remux_temp_path()` (FNV-1a hash of canonical path + len + mtime nanos) with atomic `.part.{pid}.{req_id}.mp4` → rename; added `retry_video_remux()` + `btn-retry-remux`; and gated `Space` shortcut on the active video asset.
 - **Regression tests:** `stale_video_remux_result_does_not_clear_active_remux_state`, `video_remux_arriving_outside_viewer_does_not_start_playback`, `leaving_viewer_or_selecting_still_tears_down_video_state`, `remux_temp_path_distinguishes_same_stem_across_cards`, `retry_video_remux_transitions_from_failed`.
 
 ### Issue 3 — **P1**: Out-of-Order Preview/Histogram Desync & Permanent Non-Retryable Decode Failures
-- **Status:** **Resolved** (Issue 3 & 4 commit)
-- **Fix applied:** Replaced `previews` tuple with `CachedPreview { pixels, width, height, histogram }` so each decoded preview key carries its own histogram; stopped `PreviewLoaded` / `preload_selected_preview_sync` from overwriting the thumbnail-level `histograms` map; added `active_histogram(&asset_id)` (used by `views/inspector.rs`); and added `retry_selected_preview()` (plus `"Retry Decode"` button `btn-retry-preview` in `views/viewer.rs`) and `retry_failed_thumbs()` (plus `"Retry Thumbs (N)"` button `btn-retry-thumbs` in `views/gallery.rs`).
+- **Status:** **Resolved** (`b035307`)
+- **Pre-fix evidence (at `ade9c5d`):** Concurrent `PreviewLoaded` messages overwrote shared `histograms[asset_id]` regardless of active `preview_cache_key`, and `failed_thumbs`/`preview_errors` had no retry transition.
+- **Fix applied:** Replaced `previews` tuple with `CachedPreview { pixels, width, height, histogram }`; stopped `PreviewLoaded`/`preload_selected_preview_sync` from overwriting `self.histograms`; added `active_histogram(&asset_id)` (used by `views/inspector.rs`); and added `retry_selected_preview()` (`btn-retry-preview` in `views/viewer.rs`) and `retry_failed_thumbs()` (`btn-retry-thumbs` in `views/gallery.rs`).
 - **Regression tests:** `out_of_order_preview_loaded_does_not_overwrite_active_histogram`, `retry_selected_preview_and_failed_thumbs_clear_error_states`.
 
 ### Issue 4 — **P1/P2**: Unversioned Drive Scanner Race
-- **Status:** **Resolved** (Issue 3 & 4 commit)
-- **Fix applied:** Added monotonic `drive_scan_gen: u64` on `AppState` and changed `BgMessage::DrivesScanned` to `{ scan_gen, cards }`; incremented `drive_scan_gen` on both `scan_detected_cards_async()` and `scan_detected_cards_sync()` and discarded stale results in `drain_bg()`.
+- **Status:** **Resolved** (`b035307`)
+- **Pre-fix evidence (at `ade9c5d`):** Stale `BgMessage::DrivesScanned` overwrote newer sync/async scan results and cleared `scanning_drives`.
+- **Fix applied:** Added monotonic `drive_scan_gen: u64` on `AppState` and changed `BgMessage::DrivesScanned` to `{ scan_gen, cards }`, dropping stale completions in `drain_bg()`.
 - **Regression tests:** `stale_drive_scan_cannot_overwrite_newer_scan`.
 
 ### Issue 5 — **P2**: Selection, Gesture, DB-Filter, & Hex Offset Hygiene
-- **Status:** Open
-- **Evidence:**
-  1. `state.rs:523-537`, `views/gallery.rs:226-236`, `views/db_m4root.rs:166-169`: Only `step_selected_asset` resets Lightbox zoom/pan/swipe; selecting another asset from Gallery, M4ROOT, or `select_by_stem` leaks previous zoom/pan/swipe and video playback.
-  2. `state.rs:351-381, 1106-1145`: `gallery_pinch_accum` is not reset on `close_card()` / `load_card_sync_or_async()`.
-  3. `state.rs:991-994`, `views/db_inp.rs:458, 467, 476`: `jump_to_inp_record` does not clear a conflicting `inp_type_filter`, hiding the jumped-to record from the list.
-  4. `state.rs:615-630`: `open_hex_file` accepts `offset >= total_size` without clamping.
-  5. `views/viewer.rs:324-340`: Drag pan reads `d.data_xy()` on `Move`/`Up` without checking that `Down` started while `zoom > 1.0`.
-- **Planned fix:** Centralize `select_asset_idx(idx)` calling `lightbox_reset_view()` and `stop_video_player()`; reset `gallery_pinch_accum` in `clear_card_session_state()`; clear conflicting `inp_type_filter` in `jump_to_inp_record` and route INP detail links through it; clamp `open_hex_file` offset inside file size; guard Lightbox drag pan with `lightbox_dragging_pan`.
+- **Status:** **Resolved** (Issue 5 commit)
+- **Pre-fix evidence (at `ade9c5d`):** Gallery/M4ROOT/`select_by_stem` leaked Lightbox zoom/pan/swipe and video playback; `gallery_pinch_accum` wasn't reset on close/reload; `jump_to_inp_record` left conflicting `inp_type_filter` active; `open_hex_file` accepted `offset >= total_size` without clamping; and `on_drag` read unseeded `d.data_xy()` when zooming mid-drag.
+- **Fix applied:** Added centralized `select_asset_idx(idx)` calling `lightbox_reset_view()` and `stop_video_player()` (routing `step_selected_asset`, `select_by_stem`, Gallery, and M4ROOT through it); reset `gallery_pinch_accum` in `clear_card_session_state()`; cleared conflicting `inp_type_filter` in `jump_to_inp_record` (routing INP detail links through it); clamped `open_hex_file` offset inside `total_size` (16-byte row aligned) and called `set_nav(NavSection::HexViewer)`; and guarded Lightbox drag pan with `lightbox_dragging_pan`.
+- **Regression tests:** `selecting_different_asset_resets_lightbox_zoom_pan_and_stops_video`, `close_and_reload_reset_gallery_pinch_accum`, `jump_to_inp_record_clears_conflicting_type_filter`, `open_hex_file_clamps_offset_within_file_size_and_step_without_file_is_noop`, `lightbox_drag_started_at_zoom_1_does_not_jump_pan_if_zoomed_mid_drag`.

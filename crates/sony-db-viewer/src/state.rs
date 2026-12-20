@@ -305,6 +305,7 @@ pub struct AppState {
     pub lightbox_stage_size: (f32, f32),
     pub lightbox_swipe_accum: f32,
     pub lightbox_swipe_triggered: bool,
+    pub lightbox_dragging_pan: bool,
     pub previews: HashMap<String, CachedPreview>,
     pub pending_previews: HashSet<String>,
     pub preview_errors: HashMap<String, String>,
@@ -374,6 +375,7 @@ impl AppState {
             lightbox_stage_size: (820.0, 620.0),
             lightbox_swipe_accum: 0.0,
             lightbox_swipe_triggered: false,
+            lightbox_dragging_pan: false,
             previews: HashMap::new(),
             pending_previews: HashSet::new(),
             preview_errors: HashMap::new(),
@@ -446,6 +448,7 @@ impl AppState {
         self.pan = (0.0, 0.0);
         self.lightbox_swipe_accum = 0.0;
         self.lightbox_swipe_triggered = false;
+        self.lightbox_dragging_pan = false;
         self.inp_type_filter = None;
         self.selected_inp_id = None;
         self.selected_prv_idx = None;
@@ -608,20 +611,28 @@ impl AppState {
         self.selected_asset_idx.and_then(|i| card.assets.get(i))
     }
 
+    pub fn select_asset_idx(&mut self, idx: usize) -> bool {
+        let in_bounds = self.card.as_ref().is_some_and(|c| idx < c.assets.len());
+        if !in_bounds {
+            return false;
+        }
+        if self.selected_asset_idx != Some(idx) {
+            self.selected_asset_idx = Some(idx);
+            self.lightbox_reset_view();
+            self.stop_video_player();
+        }
+        true
+    }
+
     pub fn select_by_stem(&mut self, stem: &str) -> bool {
-        let Some(card) = &self.card else {
+        let Some(idx) = self
+            .card
+            .as_ref()
+            .and_then(|c| c.assets.iter().position(|a| a.stem.eq_ignore_ascii_case(stem)))
+        else {
             return false;
         };
-        if let Some(idx) = card
-            .assets
-            .iter()
-            .position(|a| a.stem.eq_ignore_ascii_case(stem))
-        {
-            self.selected_asset_idx = Some(idx);
-            true
-        } else {
-            false
-        }
+        self.select_asset_idx(idx)
     }
 
     pub fn preload_thumbs_sync(&mut self, limit: usize) {
@@ -706,11 +717,26 @@ impl AppState {
         self.hex_file_path = Some(path.clone());
         self.hex_file_label = label.clone();
         self.hex_offset = offset;
-        self.nav = NavSection::HexViewer;
+        self.set_nav(NavSection::HexViewer);
         match SonyCard::read_hex_slice(&path, &label, offset, 512) {
             Ok(slice) => {
-                self.hex_slice = Some(slice);
-                self.hex_error = None;
+                if slice.total_size > 0 && offset >= slice.total_size {
+                    let clamped = slice.total_size.saturating_sub(16) & !15;
+                    self.hex_offset = clamped;
+                    match SonyCard::read_hex_slice(&path, &label, clamped, 512) {
+                        Ok(clamped_slice) => {
+                            self.hex_slice = Some(clamped_slice);
+                            self.hex_error = None;
+                        }
+                        Err(e) => {
+                            self.hex_slice = None;
+                            self.hex_error = Some(e.to_string());
+                        }
+                    }
+                } else {
+                    self.hex_slice = Some(slice);
+                    self.hex_error = None;
+                }
             }
             Err(e) => {
                 self.hex_slice = None;
@@ -742,6 +768,7 @@ impl AppState {
         self.pan = (0.0, 0.0);
         self.lightbox_swipe_accum = 0.0;
         self.lightbox_swipe_triggered = false;
+        self.lightbox_dragging_pan = false;
     }
 
     pub fn lightbox_zoom_by(&mut self, factor: f32, anchor: Option<(f32, f32)>) {
@@ -823,17 +850,15 @@ impl AppState {
     }
 
     pub fn step_selected_asset(&mut self, delta: isize) {
-        let Some(card) = &self.card else {
-            return;
+        let len = match &self.card {
+            Some(c) if !c.assets.is_empty() => c.assets.len() as isize,
+            _ => return,
         };
-        if card.assets.is_empty() {
-            return;
-        }
         let cur = self.selected_asset_idx.unwrap_or(0) as isize;
-        let len = card.assets.len() as isize;
         let next = (cur + delta).rem_euclid(len) as usize;
-        self.selected_asset_idx = Some(next);
-        self.lightbox_reset_view();
+        if !self.select_asset_idx(next) || self.selected_asset_idx == Some(next) {
+            self.lightbox_reset_view();
+        }
     }
 
     pub fn preview_cache_key(&self, asset_id: &str) -> String {
@@ -1144,13 +1169,24 @@ impl AppState {
     }
 
     pub fn jump_to_inp_record(&mut self, id: u32) {
+        if let Some(filter_type) = self.inp_type_filter {
+            let matches = self
+                .card
+                .as_ref()
+                .and_then(|c| c.avf_inp.as_ref())
+                .and_then(|db| db.records.get(&id))
+                .is_some_and(|r| r.rec_type == filter_type);
+            if !matches {
+                self.inp_type_filter = None;
+            }
+        }
         self.selected_inp_id = Some(id);
-        self.nav = NavSection::DbInp;
+        self.set_nav(NavSection::DbInp);
     }
 
     pub fn jump_to_prv_entry(&mut self, idx: usize) {
         self.selected_prv_idx = Some(idx);
-        self.nav = NavSection::DbPrv;
+        self.set_nav(NavSection::DbPrv);
     }
 
     pub fn drain_bg(&mut self) -> bool {

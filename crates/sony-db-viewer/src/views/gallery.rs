@@ -239,11 +239,11 @@ pub fn view_gallery(s: &AppState, k: &Kit) -> El {
                     if st.selected_asset_idx == Some(idx) {
                         st.set_nav(NavSection::Viewer);
                     } else {
-                        st.selected_asset_idx = Some(idx);
+                        st.select_asset_idx(idx);
                     }
                 })
                 .on_double_press(move |st: &mut AppState| {
-                    st.selected_asset_idx = Some(idx);
+                    st.select_asset_idx(idx);
                     st.set_nav(NavSection::Viewer);
                 })
                 .child(thumb_well)

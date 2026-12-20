@@ -455,7 +455,7 @@ fn render_record_detail(rec: &InpRecord, s: &AppState, k: &Kit) -> El {
                     Button::new(format!("RAW #{raw_id}"))
                         .control_size(ControlSize::Small)
                         .variant(ButtonVariant::Ghost)
-                        .on_press(move |st: &mut AppState| st.selected_inp_id = Some(raw_id))
+                        .on_press(move |st: &mut AppState| st.jump_to_inp_record(raw_id))
                         .build(k),
                 );
             }
@@ -464,7 +464,7 @@ fn render_record_detail(rec: &InpRecord, s: &AppState, k: &Kit) -> El {
                     Button::new(format!("JPG #{jpg_id}"))
                         .control_size(ControlSize::Small)
                         .variant(ButtonVariant::Ghost)
-                        .on_press(move |st: &mut AppState| st.selected_inp_id = Some(jpg_id))
+                        .on_press(move |st: &mut AppState| st.jump_to_inp_record(jpg_id))
                         .build(k),
                 );
             }
@@ -473,7 +473,7 @@ fn render_record_detail(rec: &InpRecord, s: &AppState, k: &Kit) -> El {
                     Button::new(format!("Faces #{mid}"))
                         .control_size(ControlSize::Small)
                         .variant(ButtonVariant::Ghost)
-                        .on_press(move |st: &mut AppState| st.selected_inp_id = Some(mid))
+                        .on_press(move |st: &mut AppState| st.jump_to_inp_record(mid))
                         .build(k),
                 );
             }

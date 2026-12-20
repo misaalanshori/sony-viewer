@@ -334,29 +334,41 @@ fn view_photo_lightbox(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> 
             true
         })
         .on_drag(|st: &mut AppState, d: &mut Drag, _| {
-            if st.zoom > 1.0 {
-                match d.phase {
-                    Phase::Down => d.set_data_xy([st.pan.0, st.pan.1]),
-                    Phase::Move => {
+            match d.phase {
+                Phase::Down => {
+                    if st.zoom > 1.0 {
+                        st.lightbox_dragging_pan = true;
+                        d.set_data_xy([st.pan.0, st.pan.1]);
+                    } else {
+                        st.lightbox_dragging_pan = false;
+                    }
+                }
+                Phase::Move => {
+                    if st.lightbox_dragging_pan && st.zoom > 1.0 {
                         let start = d.data_xy();
                         st.lightbox_set_pan(start[0] + d.dx, start[1] + d.dy);
                     }
-                    Phase::Up => {
+                }
+                Phase::Up => {
+                    let was_panning = st.lightbox_dragging_pan;
+                    st.lightbox_dragging_pan = false;
+                    if was_panning && st.zoom > 1.0 {
                         let start = d.data_xy();
                         if d.escaped() {
                             st.lightbox_set_pan(start[0], start[1]);
                         } else if !d.cancelled() {
                             st.lightbox_set_pan(start[0] + d.dx, start[1] + d.dy);
                         }
+                    } else if !was_panning
+                        && st.zoom <= 1.0
+                        && d.touch()
+                        && !d.cancelled()
+                        && d.dx.abs() > 55.0
+                        && d.dx.abs() > d.dy.abs() * 1.3
+                    {
+                        st.step_selected_asset(if d.dx < 0.0 { 1 } else { -1 });
                     }
                 }
-            } else if d.touch()
-                && matches!(d.phase, Phase::Up)
-                && !d.cancelled()
-                && d.dx.abs() > 55.0
-                && d.dx.abs() > d.dy.abs() * 1.3
-            {
-                st.step_selected_asset(if d.dx < 0.0 { 1 } else { -1 });
             }
         })
         .child(stage_content);

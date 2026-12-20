@@ -1673,4 +1673,108 @@ mod tests {
             "stale DrivesScanned must not clear active scanning_drives"
         );
     }
+
+    #[test]
+    fn selecting_different_asset_resets_lightbox_zoom_pan_and_stops_video() {
+        let mut s = synthetic_app_state();
+        assert!(s.select_by_stem("C0001"));
+        s.set_nav(NavSection::Viewer);
+        s.video_asset_id = Some("vid-C0001".into());
+        s.video_remux_state = VideoRemuxState::Remuxing { req_id: 5 };
+        s.lightbox_zoom_by(2.5, None);
+        s.lightbox_set_pan(40.0, -20.0);
+        s.lightbox_swipe_accum = 30.0;
+        s.lightbox_swipe_triggered = true;
+
+        assert!(s.select_by_stem("ISA07532"));
+        assert_eq!(s.zoom, 1.0, "selecting different asset must reset zoom");
+        assert_eq!(s.pan, (0.0, 0.0), "selecting different asset must reset pan");
+        assert_eq!(s.lightbox_swipe_accum, 0.0);
+        assert!(!s.lightbox_swipe_triggered);
+        assert!(s.video_asset_id.is_none(), "selecting different asset must stop video");
+        assert_eq!(s.video_remux_state, VideoRemuxState::Idle);
+    }
+
+    #[test]
+    fn close_and_reload_reset_gallery_pinch_accum() {
+        let mut s = synthetic_app_state();
+        s.gallery_pinch_accum = 0.19;
+        s.close_card();
+        assert_eq!(s.gallery_pinch_accum, 0.0);
+
+        s.gallery_pinch_accum = -0.18;
+        s.load_card_sync_or_async(PathBuf::from(r"Z:\__missing_issue5__"), false);
+        assert_eq!(s.gallery_pinch_accum, 0.0);
+    }
+
+    #[test]
+    fn jump_to_inp_record_clears_conflicting_type_filter() {
+        let mut s = synthetic_app_state();
+        let rec_id = s
+            .card
+            .as_ref()
+            .and_then(|c| c.avf_inp.as_ref())
+            .and_then(|db| db.records.values().find(|r| r.rec_type == 0x0011).map(|r| r.id))
+            .expect("synthetic media record");
+        s.inp_type_filter = Some(0x0032);
+        s.jump_to_inp_record(rec_id);
+        assert_eq!(s.selected_inp_id, Some(rec_id));
+        assert_eq!(s.nav, NavSection::DbInp);
+        assert!(
+            s.inp_type_filter.is_none(),
+            "jump_to_inp_record must clear conflicting inp_type_filter"
+        );
+    }
+
+    #[test]
+    fn open_hex_file_clamps_offset_within_file_size_and_step_without_file_is_noop() {
+        let mut s = AppState::new(None);
+        s.step_hex_offset(512);
+        assert_eq!(s.hex_offset, 0);
+
+        let path = std::env::temp_dir().join(format!("sony_hex_clamp_{}.bin", std::process::id()));
+        std::fs::write(&path, vec![0xAAu8; 100]).unwrap();
+        s.open_hex_file(path.clone(), "test.bin".into(), 999_999);
+        let _ = std::fs::remove_file(&path);
+
+        assert!(s.hex_offset < 100, "offset must clamp inside file size, got {}", s.hex_offset);
+        assert!(
+            s.hex_slice.as_ref().is_some_and(|hs| !hs.bytes.is_empty()),
+            "clamped hex slice must be non-empty"
+        );
+    }
+
+    #[test]
+    fn lightbox_drag_started_at_zoom_1_does_not_jump_pan_if_zoomed_mid_drag() {
+        let mut s = synthetic_app_state();
+        assert!(s.select_by_stem("ISA07533"));
+        s.set_nav(NavSection::Viewer);
+        let mut rt = Runtime::new(s, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let stage = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("lightbox-stage"))
+            .expect("missing lightbox-stage");
+        let cx = stage.rect[0] + stage.rect[2] * 0.5;
+        let cy = stage.rect[1] + stage.rect[3] * 0.5;
+
+        // Start drag while zoomed out (zoom == 1.0), move past drag slop so Phase::Down fires at zoom == 1.0,
+        // then zoom in mid-drag and continue moving.
+        rt.pointer_down(cx, cy);
+        rt.pointer_move(cx + 12.0, cy);
+        rt.frame(1.0 / 60.0);
+        rt.state.lightbox_zoom_by(2.5, None);
+        rt.state.lightbox_set_pan(100.0, -50.0);
+        rt.pointer_move(cx + 37.0, cy + 15.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(cx + 37.0, cy + 15.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.pan,
+            (100.0, -50.0),
+            "drag started at zoom 1.0 must not overwrite pan with unseeded data_xy"
+        );
+    }
 }
