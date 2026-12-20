@@ -5,6 +5,7 @@ pub mod avf_inp;
 pub mod avf_int;
 pub mod avf_prv;
 pub mod m4root;
+pub mod mp4_meta;
 pub mod types;
 
 pub use types::{
