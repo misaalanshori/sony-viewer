@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::arw::{ArwMetadata, DecodedRgba, SonyToneCurveLut};
+use crate::arw::{ArwMetadata, DecodedRgba, SonyLensProfile, SonyToneCurveLut};
 use crate::types::SonyError;
 
 use std::fs::File;
@@ -136,20 +136,18 @@ pub fn decode_arw2_with_options(
         auto_wb_gains(&bayer, w, ox, oy, half_w, half_h, bl_r, bl_g1, bl_g2, bl_b)
     };
 
-    // Extract normalized linear RGB buffer in sensor orientation (before lens warp / color matrix).
-    let mut lin_rgb = vec![[0.0f32; 3]; out_w * out_h];
-    for dy in 0..out_h {
-        let hy = dy * ds;
+    // Extract full half-size demosaiced linear RGB grid (3000x2000 for ILCE-6400) before resampling/warping.
+    let mut full_rgb = vec![[0.0f32; 3]; half_w * half_h];
+    for hy in 0..half_h {
         let y0 = oy + hy * 2;
-        for dx in 0..out_w {
-            let hx = dx * ds;
+        for hx in 0..half_w {
             let x0 = ox + hx * 2;
             let r_raw = (f32::from(bayer[y0 * w + x0]) - bl_r).max(0.0);
             let g1_raw = (f32::from(bayer[y0 * w + x0 + 1]) - bl_g1).max(0.0);
             let g2_raw = (f32::from(bayer[(y0 + 1) * w + x0]) - bl_g2).max(0.0);
             let b_raw = (f32::from(bayer[(y0 + 1) * w + x0 + 1]) - bl_b).max(0.0);
 
-            lin_rgb[dy * out_w + dx] = [
+            full_rgb[hy * half_w + hx] = [
                 r_raw / wl,
                 ((g1_raw + g2_raw) * 0.5) / wl,
                 b_raw / wl,
@@ -159,46 +157,11 @@ pub fn decode_arw2_with_options(
 
     // Optional embedded optical lens corrections (0x7032 vignetting, 0x7035 CA, 0x7037 distortion).
     let lin_rgb = if opts.apply_lens_profile && !meta.raw_profile.lens_profile.is_empty() {
-        let lp = &meta.raw_profile.lens_profile;
-        let cx = out_w as f32 * 0.5;
-        let cy = out_h as f32 * 0.5;
-        let max_r = (cx * cx + cy * cy).sqrt().max(1.0);
-        let mut corrected = vec![[0.0f32; 3]; out_w * out_h];
-        for y in 0..out_h {
-            let dy = y as f32 + 0.5 - cy;
-            for x in 0..out_w {
-                let dx = x as f32 + 0.5 - cx;
-                let r = (dx * dx + dy * dy).sqrt() / max_r;
-                let dist_s = if !lp.distortion_knots.is_empty() {
-                    (1.0 + eval_radial_knots(&lp.distortion_knots, r) / 16_384.0).clamp(0.75, 1.25)
-                } else {
-                    1.0
-                };
-                let ca_r = if !lp.ca_red_knots.is_empty() {
-                    1.0 + eval_radial_knots(&lp.ca_red_knots, r) / 1_048_576.0
-                } else {
-                    1.0
-                };
-                let ca_b = if !lp.ca_blue_knots.is_empty() {
-                    1.0 + eval_radial_knots(&lp.ca_blue_knots, r) / 1_048_576.0
-                } else {
-                    1.0
-                };
-                let vig_gain = if !lp.vignetting_knots.is_empty() {
-                    2.0_f32.powf((eval_radial_knots(&lp.vignetting_knots, r) / 8_192.0).clamp(-0.5, 2.0))
-                } else {
-                    1.0
-                };
-
-                let r_val = sample_bilinear_ch(&lin_rgb, out_w, out_h, cx + dx * dist_s * ca_r, cy + dy * dist_s * ca_r, 0);
-                let g_val = sample_bilinear_ch(&lin_rgb, out_w, out_h, cx + dx * dist_s, cy + dy * dist_s, 1);
-                let b_val = sample_bilinear_ch(&lin_rgb, out_w, out_h, cx + dx * dist_s * ca_b, cy + dy * dist_s * ca_b, 2);
-                corrected[y * out_w + x] = [r_val * vig_gain, g_val * vig_gain, b_val * vig_gain];
-            }
-        }
-        corrected
+        warp_lens_profile(&full_rgb, half_w, half_h, out_w, out_h, &meta.raw_profile.lens_profile)
+    } else if ds == 1 && out_w == half_w && out_h == half_h {
+        full_rgb
     } else {
-        lin_rgb
+        downsample_box(&full_rgb, half_w, half_h, out_w, out_h, ds)
     };
 
     // Estimate exposure gain from median green luminance of the processed linear image.
@@ -418,22 +381,133 @@ fn eval_radial_knots(knots: &[i16], r: f32) -> f32 {
     f32::from(knots[i0]) * (1.0 - frac) + f32::from(knots[i1]) * frac
 }
 
-fn sample_bilinear_ch(buf: &[[f32; 3]], w: usize, h: usize, sx: f32, sy: f32, ch: usize) -> f32 {
-    let x = sx.clamp(0.0, (w - 1) as f32);
-    let y = sy.clamp(0.0, (h - 1) as f32);
-    let x0 = x.floor() as usize;
-    let y0 = y.floor() as usize;
-    let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
-    let fx = x - x0 as f32;
-    let fy = y - y0 as f32;
-    let v00 = buf[y0 * w + x0][ch];
-    let v10 = buf[y0 * w + x1][ch];
-    let v01 = buf[y1 * w + x0][ch];
-    let v11 = buf[y1 * w + x1][ch];
-    let top = v00 * (1.0 - fx) + v10 * fx;
-    let bot = v01 * (1.0 - fx) + v11 * fx;
-    top * (1.0 - fy) + bot * fy
+fn downsample_box(
+    src: &[[f32; 3]],
+    src_w: usize,
+    src_h: usize,
+    out_w: usize,
+    out_h: usize,
+    ds: usize,
+) -> Vec<[f32; 3]> {
+    let mut out = vec![[0.0f32; 3]; out_w * out_h];
+    for y in 0..out_h {
+        let sy0 = (y * ds).min(src_h.saturating_sub(1));
+        let sy1 = (sy0 + ds).min(src_h);
+        for x in 0..out_w {
+            let sx0 = (x * ds).min(src_w.saturating_sub(1));
+            let sx1 = (sx0 + ds).min(src_w);
+            let mut acc = [0.0f32; 3];
+            let mut count = 0u32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let p = src[sy * src_w + sx];
+                    acc[0] += p[0];
+                    acc[1] += p[1];
+                    acc[2] += p[2];
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let inv = 1.0 / count as f32;
+                out[y * out_w + x] = [acc[0] * inv, acc[1] * inv, acc[2] * inv];
+            }
+        }
+    }
+    out
+}
+
+fn warp_lens_profile(
+    src: &[[f32; 3]],
+    src_w: usize,
+    src_h: usize,
+    out_w: usize,
+    out_h: usize,
+    lp: &SonyLensProfile,
+) -> Vec<[f32; 3]> {
+    let dst_cx = out_w as f32 * 0.5;
+    let dst_cy = out_h as f32 * 0.5;
+    let max_r = dst_cx.hypot(dst_cy).max(1.0);
+    let src_cx = src_w as f32 * 0.5;
+    let src_cy = src_h as f32 * 0.5;
+    let mut corrected = vec![[0.0f32; 3]; out_w * out_h];
+    for y in 0..out_h {
+        let dy = y as f32 + 0.5 - dst_cy;
+        let ndy = dy / dst_cy.max(1.0);
+        for x in 0..out_w {
+            let dx = x as f32 + 0.5 - dst_cx;
+            let ndx = dx / dst_cx.max(1.0);
+            let r = dx.hypot(dy) / max_r;
+            let dist_s = if !lp.distortion_knots.is_empty() {
+                (1.0 + eval_radial_knots(&lp.distortion_knots, r) / 16_384.0).clamp(0.75, 1.25)
+            } else {
+                1.0
+            };
+            let ca_r = if !lp.ca_red_knots.is_empty() {
+                1.0 + eval_radial_knots(&lp.ca_red_knots, r) / 1_048_576.0
+            } else {
+                1.0
+            };
+            let ca_b = if !lp.ca_blue_knots.is_empty() {
+                1.0 + eval_radial_knots(&lp.ca_blue_knots, r) / 1_048_576.0
+            } else {
+                1.0
+            };
+            let vig_gain = if !lp.vignetting_knots.is_empty() {
+                2.0_f32.powf((eval_radial_knots(&lp.vignetting_knots, r) / 8_192.0).clamp(-0.5, 2.0))
+            } else {
+                1.0
+            };
+
+            let sx_g = src_cx + ndx * src_cx * dist_s - 0.5;
+            let sy_g = src_cy + ndy * src_cy * dist_s - 0.5;
+            let sx_r = src_cx + ndx * src_cx * dist_s * ca_r - 0.5;
+            let sy_r = src_cy + ndy * src_cy * dist_s * ca_r - 0.5;
+            let sx_b = src_cx + ndx * src_cx * dist_s * ca_b - 0.5;
+            let sy_b = src_cy + ndy * src_cy * dist_s * ca_b - 0.5;
+
+            let r_val = sample_catmull_rom_ch(src, src_w, src_h, sx_r, sy_r, 0);
+            let g_val = sample_catmull_rom_ch(src, src_w, src_h, sx_g, sy_g, 1);
+            let b_val = sample_catmull_rom_ch(src, src_w, src_h, sx_b, sy_b, 2);
+            corrected[y * out_w + x] = [r_val * vig_gain, g_val * vig_gain, b_val * vig_gain];
+        }
+    }
+    corrected
+}
+
+#[inline]
+fn cubic_catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let a = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
+    let b = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+    let c = -0.5 * p0 + 0.5 * p2;
+    ((a * t + b) * t + c) * t + p1
+}
+
+fn sample_catmull_rom_ch(buf: &[[f32; 3]], w: usize, h: usize, sx: f32, sy: f32, ch: usize) -> f32 {
+    let max_x = (w - 1) as isize;
+    let max_y = (h - 1) as isize;
+    let x = sx.clamp(0.0, max_x as f32);
+    let y = sy.clamp(0.0, max_y as f32);
+    let x1 = x.floor() as isize;
+    let y1 = y.floor() as isize;
+    let fx = x - x1 as f32;
+    let fy = y - y1 as f32;
+
+    let mut rows = [0.0f32; 4];
+    for (ri, dy) in (-1isize..=2).enumerate() {
+        let yy = (y1 + dy).clamp(0, max_y) as usize * w;
+        let x0 = (x1 - 1).clamp(0, max_x) as usize;
+        let xa = x1.clamp(0, max_x) as usize;
+        let x2 = (x1 + 1).clamp(0, max_x) as usize;
+        let x3 = (x1 + 2).clamp(0, max_x) as usize;
+        rows[ri] = cubic_catmull_rom(
+            buf[yy + x0][ch],
+            buf[yy + xa][ch],
+            buf[yy + x2][ch],
+            buf[yy + x3][ch],
+            fx,
+        );
+    }
+    cubic_catmull_rom(rows[0], rows[1], rows[2], rows[3], fy).max(0.0)
 }
 
 fn eval_sony_tone_lut_u8(lut: &SonyToneCurveLut, c: f32) -> u8 {
@@ -579,6 +653,79 @@ mod tests {
             "expected vignetting correction to brighten corner: on={:.2} off={:.2}",
             corner_luma(&full),
             corner_luma(&no_lens)
+        );
+    }
+
+    #[test]
+    fn lens_warp_identity_preserves_exact_pixels_without_half_pixel_blur() {
+        let (w, h) = (32usize, 32usize);
+        let mut src = vec![[0.0f32; 3]; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if (x + y) % 2 == 0 { 0.85 } else { 0.12 };
+                let imp = if x == 16 && y == 16 { 1.0 } else { v };
+                src[y * w + x] = [imp, v, 1.0 - v];
+            }
+        }
+        let lp = SonyLensProfile {
+            vignetting_knots: vec![0; 11],
+            ca_red_knots: vec![0; 11],
+            ca_blue_knots: vec![0; 11],
+            distortion_knots: vec![0; 11],
+        };
+        let dst = warp_lens_profile(&src, w, h, w, h, &lp);
+        for (i, (a, b)) in src.iter().zip(dst.iter()).enumerate() {
+            assert!(
+                (a[0] - b[0]).abs() < 1e-4
+                    && (a[1] - b[1]).abs() < 1e-4
+                    && (a[2] - b[2]).abs() < 1e-4,
+                "pixel {i} drifted at identity warp: src={a:?} dst={b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lens_warp_keeps_uniform_microcontrast_without_blurry_splotches() {
+        let (sw, sh, ow, oh) = (600usize, 400usize, 300usize, 200usize);
+        let mut seed = 0x1234_5678u64;
+        let mut src = vec![[0.0f32; 3]; sw * sh];
+        for px in &mut src {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let n = ((seed >> 40) as f32) / (1u64 << 24) as f32;
+            *px = [n, n, n];
+        }
+        let lp = SonyLensProfile {
+            vignetting_knots: Vec::new(),
+            ca_red_knots: Vec::new(),
+            ca_blue_knots: Vec::new(),
+            distortion_knots: vec![79, -7, -129, -273, -453, -654, -891, -1136, -1402, -1660, -1933],
+        };
+        let dst = warp_lens_profile(&src, sw, sh, ow, oh, &lp);
+        let mut min_var = f64::INFINITY;
+        let mut max_var = 0.0f64;
+        for ty in (30..170).step_by(20) {
+            for tx in (40..260).step_by(20) {
+                let mut sum = 0.0;
+                let mut sum_sq = 0.0;
+                let mut count = 0.0;
+                for y in ty..ty + 20 {
+                    for x in tx..tx + 20 {
+                        let v = f64::from(dst[y * ow + x][1]);
+                        sum += v;
+                        sum_sq += v * v;
+                        count += 1.0;
+                    }
+                }
+                let mean = sum / count;
+                let var = (sum_sq / count - mean * mean).max(0.0);
+                min_var = min_var.min(var);
+                max_var = max_var.max(var);
+            }
+        }
+        assert!(
+            min_var > 0.0 && max_var / min_var < 2.2,
+            "expected uniform sharpness across radial warp, got min_var={min_var:.5} max_var={max_var:.5} ratio={:.2}",
+            max_var / min_var.max(1e-9)
         );
     }
 }
