@@ -1,4 +1,4 @@
-use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, row, text};
+use rune::{Color, El, GesturePhase, MagnifyEvent, ScrollSpec, SurfaceFit, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 use sony_card::{MediaKind, format_bytes, format_duration_ms};
 
@@ -58,6 +58,27 @@ pub fn view_gallery(s: &AppState, k: &Kit) -> El {
         .child(filter_btn("JPG Del", MediaFilter::DeletedJpg))
         .child(el().grow(1.0))
         .child(
+            Button::new("−")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .on_press(|st: &mut AppState| st.adjust_gallery_cols(1))
+                .build(k)
+                .key("btn-cols-more"),
+        )
+        .child(
+            text(format!("{}×", s.gallery_cols.clamp(2, 6)))
+                .font(k.ty.small)
+                .color(k.c.text_weak),
+        )
+        .child(
+            Button::new("+")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .on_press(|st: &mut AppState| st.adjust_gallery_cols(-1))
+                .build(k)
+                .key("btn-cols-fewer"),
+        )
+        .child(
             Button::new(format!("Sort: {}", s.sort_order.label()))
                 .control_size(ControlSize::Small)
                 .variant(ButtonVariant::Ghost)
@@ -106,11 +127,18 @@ pub fn view_gallery(s: &AppState, k: &Kit) -> El {
         None
     };
 
-    // Build rows of 4 cards (works cleanly in any desktop width).
-    let cols = 4usize;
+    // Responsive column grid controlled by pinch-to-zoom or toolbar −/+ controls.
+    let cols = s.gallery_cols.clamp(2, 6);
+    let thumb_h = match cols {
+        2 => 190.0,
+        3 => 150.0,
+        4 => 120.0,
+        5 => 100.0,
+        _ => 86.0,
+    };
     let mut grid = col().w_full().gap(10.0).pr(10.0);
-    for chunk in indices.chunks(cols) {
-        let mut r = row().w_full().gap(10.0);
+    for (ri, chunk) in indices.chunks(cols).enumerate() {
+        let mut r = row().key(format!("grid-row-{ri}")).w_full().gap(10.0);
         for &idx in chunk {
             let asset = &card.assets[idx];
             let selected = s.selected_asset_idx == Some(idx);
@@ -118,14 +146,14 @@ pub fn view_gallery(s: &AppState, k: &Kit) -> El {
 
             let thumb_well = if let Some(px) = s.thumbs.get(&asset.id) {
                 el().w_full()
-                    .h(120.0)
+                    .h(thumb_h)
                     .radius(6.0)
                     .fill(Color::BLACK)
                     .clip_rounded(6.0)
                     .pixels_fit(px, SurfaceFit::Fit)
             } else {
                 el().w_full()
-                    .h(120.0)
+                    .h(thumb_h)
                     .radius(6.0)
                     .center()
                     .fill(theme::subtle_surface(s.dark))
@@ -202,6 +230,10 @@ pub fn view_gallery(s: &AppState, k: &Kit) -> El {
                         st.selected_asset_idx = Some(idx);
                     }
                 })
+                .on_double_press(move |st: &mut AppState| {
+                    st.selected_asset_idx = Some(idx);
+                    st.nav = NavSection::Viewer;
+                })
                 .child(thumb_well)
                 .child(
                     row()
@@ -275,6 +307,17 @@ pub fn view_gallery(s: &AppState, k: &Kit) -> El {
                     .grow(1.0)
                     .min_h(0.0)
                     .scroll(ScrollSpec { stick_bottom: false })
+                    .on_magnify(|st: &mut AppState, ev: MagnifyEvent, _| {
+                        match ev.phase {
+                            GesturePhase::Began | GesturePhase::Ended => {
+                                st.gallery_pinch_accum = 0.0;
+                            }
+                            GesturePhase::Moved => {
+                                st.apply_gallery_pinch(ev.delta);
+                            }
+                        }
+                        true
+                    })
                     .child(grid),
             ),
         )

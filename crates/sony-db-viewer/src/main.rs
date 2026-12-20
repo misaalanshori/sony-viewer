@@ -610,4 +610,75 @@ mod tests {
             rt.state.zoom
         );
     }
+
+    #[test]
+    fn gallery_pinch_adjusts_column_density_within_bounds() {
+        let path = sample_card_path();
+        if path.is_none() {
+            return;
+        }
+        let mut s = AppState::new(path);
+        s.nav = NavSection::Gallery;
+        assert_eq!(s.gallery_cols, 4);
+        let mut rt = Runtime::new(s, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let vp = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("gallery-scroll"))
+            .expect("missing gallery-scroll");
+        let cx = vp.rect[0] + vp.rect[2] * 0.5;
+        let cy = vp.rect[1] + vp.rect[3] * 0.5;
+
+        // Pinch out -> bigger cards -> fewer columns (4 -> 3)
+        rt.magnify_event(
+            rune::MagnifyEvent::new(0.0)
+                .at(cx, cy)
+                .phase(rune::GesturePhase::Began),
+        );
+        rt.magnify_event(
+            rune::MagnifyEvent::new(0.3)
+                .at(cx, cy)
+                .phase(rune::GesturePhase::Moved),
+        );
+        rt.magnify_event(
+            rune::MagnifyEvent::new(0.0)
+                .at(cx, cy)
+                .phase(rune::GesturePhase::Ended),
+        );
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.gallery_cols, 3);
+
+        // Pinch in twice -> smaller cards -> more columns (3 -> 5)
+        rt.magnify_event(
+            rune::MagnifyEvent::new(-0.5)
+                .at(cx, cy)
+                .phase(rune::GesturePhase::Moved),
+        );
+        rt.magnify_event(
+            rune::MagnifyEvent::new(0.0)
+                .at(cx, cy)
+                .phase(rune::GesturePhase::Ended),
+        );
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.gallery_cols, 5);
+
+        // Extreme pinches clamp cleanly to 2..=6
+        rt.magnify_event(
+            rune::MagnifyEvent::new(-2.0)
+                .at(cx, cy)
+                .phase(rune::GesturePhase::Moved),
+        );
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.gallery_cols, 6);
+
+        rt.magnify_event(
+            rune::MagnifyEvent::new(3.0)
+                .at(cx, cy)
+                .phase(rune::GesturePhase::Moved),
+        );
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.gallery_cols, 2);
+    }
 }

@@ -233,6 +233,8 @@ pub struct AppState {
     pub lens_filter: Option<String>,
     pub search: TextEdit,
     pub sort_order: SortOrder,
+    pub gallery_cols: usize,
+    pub gallery_pinch_accum: f32,
     // Caches populated asynchronously off the UI thread
     pub thumbs: HashMap<String, Pixels>,
     pub arw_metas: HashMap<String, ArwMetadata>,
@@ -299,6 +301,8 @@ impl AppState {
             lens_filter: None,
             search: TextEdit::new(""),
             sort_order: SortOrder::DisplayIndex,
+            gallery_cols: 4,
+            gallery_pinch_accum: 0.0,
             thumbs: HashMap::new(),
             arw_metas: HashMap::new(),
             histograms: HashMap::new(),
@@ -696,6 +700,25 @@ impl AppState {
             self.lightbox_reset_view();
         } else {
             self.lightbox_zoom_by(2.5 / self.zoom.max(1.0), anchor);
+        }
+    }
+
+    pub fn adjust_gallery_cols(&mut self, delta: isize) {
+        self.gallery_cols = (self.gallery_cols as isize + delta).clamp(2, 6) as usize;
+    }
+
+    pub fn apply_gallery_pinch(&mut self, delta: f32) {
+        if !delta.is_finite() {
+            return;
+        }
+        self.gallery_pinch_accum += delta;
+        while self.gallery_pinch_accum >= 0.22 {
+            self.adjust_gallery_cols(-1);
+            self.gallery_pinch_accum -= 0.22;
+        }
+        while self.gallery_pinch_accum <= -0.22 {
+            self.adjust_gallery_cols(1);
+            self.gallery_pinch_accum += 0.22;
         }
     }
 
