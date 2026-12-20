@@ -12,6 +12,10 @@ pub mod m4root;
 pub mod mp4_meta;
 pub mod types;
 
+pub use arw::{
+    SonyLensProfile, SonyRawProfileData, SonyToneCurveLut, WbPreset, sony_decrypt,
+};
+pub use arw2_raw::{RawDevelopOptions, WbPresetChoice};
 pub use card::{CardFileEntry, IntegrityReport, MediaAsset, SonyCard, StorageBucket};
 pub use detect::{
     DetectedCard, detect_sony_cards_in, detect_system_sony_cards, inspect_card_candidate,

@@ -63,6 +63,73 @@ pub struct SonyMakerNote {
     pub tags: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WbPreset {
+    pub name: &'static str,
+    pub rggb: [u16; 4],
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SonyLensProfile {
+    pub vignetting_knots: Vec<i16>,
+    pub ca_red_knots: Vec<i16>,
+    pub ca_blue_knots: Vec<i16>,
+    pub distortion_knots: Vec<i16>,
+}
+
+impl SonyLensProfile {
+    pub fn is_empty(&self) -> bool {
+        self.vignetting_knots.is_empty()
+            && self.ca_red_knots.is_empty()
+            && self.ca_blue_knots.is_empty()
+            && self.distortion_knots.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SonyToneCurveLut {
+    pub input: Vec<i32>,
+    pub output: Vec<i32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SonyRawProfileData {
+    pub color_matrix: Option<[i16; 9]>,
+    pub wb_presets: Vec<WbPreset>,
+    pub tone_lut: Option<SonyToneCurveLut>,
+    pub lens_profile: SonyLensProfile,
+    pub creative_style: Option<String>,
+    pub dro_mode: Option<u32>,
+}
+
+/// Safe pure-Rust implementation of Sony's SR2DataIFD LFSR stream cipher.
+pub fn sony_decrypt(buf: &[u8], mut key: u32) -> Vec<u8> {
+    let mut pad = [0u32; 128];
+    for slot in pad.iter_mut().take(4) {
+        key = key.wrapping_mul(48_828_125).wrapping_add(1);
+        *slot = key;
+    }
+    pad[3] = (pad[3] << 1) | ((pad[0] ^ pad[2]) >> 31);
+    for p in 4..127 {
+        pad[p] = ((pad[p - 4] ^ pad[p - 2]) << 1) | ((pad[p - 3] ^ pad[p - 1]) >> 31);
+    }
+    for slot in pad.iter_mut().take(127) {
+        *slot = slot.swap_bytes();
+    }
+    let mut out = buf.to_vec();
+    let mut p = 127usize;
+    let mut i = 0usize;
+    while i + 4 <= out.len() {
+        pad[p & 127] = pad[(p + 1) & 127] ^ pad[(p + 65) & 127];
+        let w = u32::from_le_bytes([out[i], out[i + 1], out[i + 2], out[i + 3]]) ^ pad[p & 127];
+        let wb = w.to_le_bytes();
+        out[i..i + 4].copy_from_slice(&wb);
+        p += 1;
+        i += 4;
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct ArwMetadata {
     pub make: String,
@@ -107,6 +174,7 @@ pub struct ArwMetadata {
     pub thumb_jpeg_offset: u64,
     pub thumb_jpeg_len: u64,
     pub maker_note: SonyMakerNote,
+    pub raw_profile: SonyRawProfileData,
 }
 
 impl ArwMetadata {
@@ -240,6 +308,7 @@ impl ArwMetadata {
         let mut white_level = 16383u32;
         let mut wb_rggb_levels = [0u16; 4];
         let mut cfa_pattern = [0u8, 1, 1, 2];
+        let mut raw_profile = SonyRawProfileData::default();
 
         if let Some(sub_off) = ifd_u32(&ifd0, data, 0x014a, le)
             && let Ok((sub, _)) = read_ifd(data, sub_off as usize, le)
@@ -279,6 +348,105 @@ impl ArwMetadata {
             }
             if crop_size == (0, 0) {
                 crop_size = (raw_width, raw_height);
+            }
+
+            // Embedded optical lens correction curves (first i16 is active knot count).
+            let vig = ifd_i16_vec(&sub, data, 0x7032, le);
+            if let Some(&n) = vig.first() {
+                let n = (n.max(0) as usize).min(vig.len().saturating_sub(1));
+                if n > 0 {
+                    raw_profile.lens_profile.vignetting_knots = vig[1..1 + n].to_vec();
+                }
+            }
+            let ca = ifd_i16_vec(&sub, data, 0x7035, le);
+            if let Some(&n) = ca.first() {
+                let n = (n.max(0) as usize).min(ca.len().saturating_sub(1));
+                let half = n / 2;
+                if half > 0 {
+                    raw_profile.lens_profile.ca_red_knots = ca[1..1 + half].to_vec();
+                    raw_profile.lens_profile.ca_blue_knots = ca[1 + half..1 + 2 * half].to_vec();
+                }
+            }
+            let dist = ifd_i16_vec(&sub, data, 0x7037, le);
+            if let Some(&n) = dist.first() {
+                let n = (n.max(0) as usize).min(dist.len().saturating_sub(1));
+                if n > 0 {
+                    raw_profile.lens_profile.distortion_knots = dist[1..1 + n].to_vec();
+                }
+            }
+        }
+
+        // CreativeStyle & DRO mode from MakerNote tags.
+        for (name, val) in &maker_note.tags {
+            if name == "CreativeStyle" && !val.trim().is_empty() {
+                raw_profile.creative_style = Some(val.trim().to_string());
+            } else if name == "DynamicRangeOptimizer"
+                && let Ok(v) = val.trim().parse::<u32>()
+            {
+                raw_profile.dro_mode = Some(v);
+            }
+        }
+
+        // Decrypt SR2DataIFD via IFD0 tag 0xc634 (DNGPrivateData -> SR2SubIFD, stored as 4-byte BYTE offset).
+        if let Some(sr2_off) = ifd0.get(&0xc634).map(|e| e.raw_val)
+            && let Ok((sr2, _)) = read_ifd(data, sr2_off as usize, le)
+            && let (Some(data_off), Some(data_len)) =
+                (ifd_u32(&sr2, data, 0x7200, le), ifd_u32(&sr2, data, 0x7201, le))
+            && let Some(key_entry) = sr2.get(&0x7221)
+        {
+            let doff = data_off as usize;
+            let dlen = data_len as usize;
+            let key = key_entry.raw_val;
+            if dlen >= 6 && doff.checked_add(dlen).is_some_and(|end| end <= data.len()) {
+                let dec = sony_decrypt(&data[doff..doff + dlen], key);
+                let mut full = data[..doff + dlen].to_vec();
+                full[doff..doff + dlen].copy_from_slice(&dec);
+                if let Ok((sdata, _)) = read_ifd(&full, doff, le) {
+                    let cm = ifd_i16_vec(&sdata, &full, 0x7800, le);
+                    if cm.len() >= 9 {
+                        let mut m = [0i16; 9];
+                        m.copy_from_slice(&cm[..9]);
+                        raw_profile.color_matrix = Some(m);
+                    }
+                    let lx = ifd_i32_vec(&sdata, &full, 0x7805, le);
+                    let ly = ifd_i32_vec(&sdata, &full, 0x7806, le);
+                    let pair_len = lx.len().min(ly.len());
+                    let mut input = Vec::new();
+                    let mut output = Vec::new();
+                    for idx in 0..pair_len {
+                        if lx[idx] > 0 && ly[idx] >= 0 {
+                            input.push(lx[idx]);
+                            output.push(ly[idx]);
+                        } else {
+                            break;
+                        }
+                    }
+                    if input.len() >= 8 {
+                        raw_profile.tone_lut = Some(SonyToneCurveLut { input, output });
+                    }
+                    let presets: &[(u16, &'static str)] = &[
+                        (0x7820, "Daylight"),
+                        (0x7821, "Cloudy"),
+                        (0x7825, "Shade"),
+                        (0x7822, "Tungsten"),
+                        (0x7824, "Fluorescent"),
+                        (0x7823, "Flash"),
+                    ];
+                    for &(tag, label) in presets {
+                        let vals = ifd_i16_vec(&sdata, &full, tag, le);
+                        if vals.len() >= 3 && vals[0] > 0 && vals[1] > 0 && vals[2] > 0 {
+                            raw_profile.wb_presets.push(WbPreset {
+                                name: label,
+                                rggb: [
+                                    vals[0] as u16,
+                                    vals[1] as u16,
+                                    vals[1] as u16,
+                                    vals[2] as u16,
+                                ],
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -323,6 +491,7 @@ impl ArwMetadata {
             thumb_jpeg_offset,
             thumb_jpeg_len,
             maker_note,
+            raw_profile,
         })
     }
 
@@ -559,6 +728,50 @@ fn ifd_u16_vec(
         };
         out.push(v);
         p += stride;
+    }
+    out
+}
+
+fn ifd_i16_vec(
+    map: &std::collections::BTreeMap<u16, IfdEntry>,
+    data: &[u8],
+    tag: u16,
+    le: bool,
+) -> Vec<i16> {
+    let Some(e) = map.get(&tag) else {
+        return Vec::new();
+    };
+    let s = e.slice(data);
+    let mut out = Vec::new();
+    let stride = if e.typ == 3 || e.typ == 8 { 2 } else { 4 };
+    let mut p = 0;
+    while p + stride <= s.len() {
+        let v = if stride == 2 {
+            r_u16(s, p, le) as i16
+        } else {
+            r_u32(s, p, le) as i16
+        };
+        out.push(v);
+        p += stride;
+    }
+    out
+}
+
+fn ifd_i32_vec(
+    map: &std::collections::BTreeMap<u16, IfdEntry>,
+    data: &[u8],
+    tag: u16,
+    le: bool,
+) -> Vec<i32> {
+    let Some(e) = map.get(&tag) else {
+        return Vec::new();
+    };
+    let s = e.slice(data);
+    let mut out = Vec::new();
+    let mut p = 0;
+    while p + 4 <= s.len() {
+        out.push(r_u32(s, p, le) as i32);
+        p += 4;
     }
     out
 }
@@ -801,5 +1014,35 @@ mod tests {
             let preview2 = m2.decode_preview_rgba(p2).expect("decode portrait preview");
             assert_eq!((preview2.width, preview2.height), (1080, 1616));
         }
+    }
+
+    #[test]
+    fn decrypts_sr2_profile_and_lens_curves_from_real_arw() {
+        let p = Path::new(r"D:\DCIM\100MSDCF\ISA07532.ARW");
+        if !p.exists() {
+            return;
+        }
+        let m = ArwMetadata::open(p).expect("parse ISA07532.ARW");
+        let prof = &m.raw_profile;
+        assert_eq!(
+            prof.color_matrix,
+            Some([1280, -211, -12, 64, 1151, -159, 31, -259, 1284])
+        );
+        assert!(
+            prof.wb_presets.len() >= 6,
+            "expected >= 6 WB presets, got {}",
+            prof.wb_presets.len()
+        );
+        let lut = prof.tone_lut.as_ref().expect("expected 0x7805/0x7806 tone LUT");
+        assert!(lut.input.len() >= 80, "expected >= 80 LUT knots, got {}", lut.input.len());
+        assert_eq!(lut.input.len(), lut.output.len());
+        for w in lut.output.windows(2) {
+            assert!(w[1] >= w[0], "tone LUT output must be monotonically non-decreasing");
+        }
+        assert_eq!(prof.lens_profile.vignetting_knots.len(), 11);
+        assert_eq!(prof.lens_profile.distortion_knots.len(), 11);
+        assert_eq!(prof.lens_profile.ca_red_knots.len(), 11);
+        assert_eq!(prof.lens_profile.ca_blue_knots.len(), 11);
+        assert_eq!(prof.creative_style.as_deref(), Some("Standard"));
     }
 }
