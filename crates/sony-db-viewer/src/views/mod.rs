@@ -5,6 +5,8 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use crate::state::{AppState, NavSection};
 use crate::theme;
 
+pub mod gallery;
+pub mod inspector;
 pub mod overview;
 
 static ICON_OVERVIEW: Icon = Icon {
@@ -54,6 +56,14 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                         })
                         .build(&k)
                         .key("btn-open-card"),
+                )
+                .child(
+                    Button::new("Inspector")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|st: &mut AppState| st.inspector.toggle())
+                        .build(&k)
+                        .key("btn-inspector"),
                 )
                 .child(
                     Button::new(if s.dark { "Light" } else { "Dark" })
@@ -119,6 +129,7 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
 
     let main_content = match s.nav {
         NavSection::Overview => overview::view_overview(s, &k),
+        NavSection::Gallery => gallery::view_gallery(s, &k),
         NavSection::HexViewer => overview::view_hex_inspector(s, &k),
         other => placeholder_view(other, s, &k),
     };
@@ -153,9 +164,16 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .child(el().grow(1.0).min_h(0.0).w_full().child(main_content))
         .child(status_bar);
 
+    let inspector_content = inspector::view_inspector(s, &k);
+
     SplitView::new(main_col)
         .toolbar(toolbar)
         .sidebar(&s.sidebar, |st: &mut AppState| &mut st.sidebar, sidebar)
+        .inspector(
+            &s.inspector,
+            |st: &mut AppState| &mut st.inspector,
+            inspector_content,
+        )
         .window_drag(true)
         .build(&k)
         .on_drop_files(|st: &mut AppState, paths: &[std::path::PathBuf], _| {
