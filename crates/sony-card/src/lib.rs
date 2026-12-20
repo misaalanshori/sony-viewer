@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod arw;
+pub mod arw2_raw;
 pub mod avchd;
 pub mod avf_inp;
 pub mod avf_int;
