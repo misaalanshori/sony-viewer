@@ -226,6 +226,38 @@ mod tests {
     }
 
     #[test]
+    fn every_nav_section_renders_cleanly_on_real_card() {
+        let sections = [
+            (NavSection::Overview, "Database Integrity Audit"),
+            (NavSection::Gallery, "ISA07532"),
+            (NavSection::Viewer, "Faces"),
+            (NavSection::DbInp, "Active Record Browser"),
+            (NavSection::DbPrv, "Playback Quick-Index Header"),
+            (NavSection::DbInt, "Thumbnail Pool"),
+            (NavSection::DbM4Root, "MEDIAPRO.XML"),
+            (NavSection::DbAvchd, "DSLR-00002G_MC1"),
+            (NavSection::HexViewer, "Offset"),
+        ];
+        for (nav, expected) in sections {
+            let mut s = AppState::new(AppState::default_card_path());
+            if s.card.is_none() {
+                return;
+            }
+            s.nav = nav;
+            if nav == NavSection::Gallery {
+                s.preload_thumbs_sync(2);
+            }
+            let mut rt = Runtime::new(s, views::root_view, (1400.0, 860.0), Env::new(true, 1.0));
+            let _ = rt.frame(0.016);
+            let a11y = format!("{}", rt.accessibility_json());
+            assert!(
+                a11y.contains(expected),
+                "section {nav:?} missing expected text {expected:?}"
+            );
+        }
+    }
+
+    #[test]
     fn theme_toggle_and_hex_paging_work() {
         let mut s = AppState::new(AppState::default_card_path());
         assert!(s.dark);

@@ -1,10 +1,15 @@
 use rune::{Cx, El, Icon, col, el, row, text};
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarSection, SplitView, Toolbar};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize};
 
 use crate::state::{AppState, NavSection};
 use crate::theme;
 
+pub mod db_avchd;
+pub mod db_inp;
+pub mod db_int;
+pub mod db_m4root;
+pub mod db_prv;
 pub mod gallery;
 pub mod inspector;
 pub mod overview;
@@ -132,8 +137,12 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         NavSection::Overview => overview::view_overview(s, &k),
         NavSection::Gallery => gallery::view_gallery(s, &k),
         NavSection::Viewer => viewer::view_viewer(s, &k),
+        NavSection::DbInp => db_inp::view_db_inp(s, &k),
+        NavSection::DbPrv => db_prv::view_db_prv(s, &k),
+        NavSection::DbInt => db_int::view_db_int(s, &k),
+        NavSection::DbM4Root => db_m4root::view_db_m4root(s, &k),
+        NavSection::DbAvchd => db_avchd::view_db_avchd(s, &k),
         NavSection::HexViewer => overview::view_hex_inspector(s, &k),
-        other => placeholder_view(other, s, &k),
     };
 
     let status_bar = row()
@@ -188,26 +197,4 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 st.load_card_sync_or_async(target, true);
             }
         })
-}
-
-fn placeholder_view(section: NavSection, s: &AppState, k: &Kit) -> El {
-    col()
-        .w_full()
-        .h_full()
-        .center()
-        .gap(8.0)
-        .child(
-            text(section.title())
-                .font(k.ty.body_medium)
-                .color(k.c.text_strong),
-        )
-        .child(
-            text(if s.card.is_some() {
-                "Ready — module lands in next commit."
-            } else {
-                "Open a Sony memory card folder first."
-            })
-            .font(k.ty.body)
-            .color(k.c.text_weak),
-        )
 }

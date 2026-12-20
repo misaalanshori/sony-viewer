@@ -95,6 +95,7 @@ pub struct NormalizedFaceBox {
 
 /// Transforms a Sony `0x0032` face detection box from native sensor coords `(x, y, w, h)`
 /// inside `(src_w, src_h)` into normalized `[0..1]` display coords after EXIF orientation.
+#[allow(clippy::too_many_arguments)]
 pub fn transform_face_box(
     x: u16,
     y: u16,
@@ -184,6 +185,7 @@ pub struct AppState {
     pub video_rtmd_sample: Option<RtmdSample>,
     pub video_rtmd_frame: Option<usize>,
     // DB cross-jump target
+    pub inp_type_filter: Option<u16>,
     pub selected_inp_id: Option<u32>,
     pub selected_prv_idx: Option<usize>,
     // Hex viewer state
@@ -236,6 +238,7 @@ impl AppState {
             video_last_time: 0.0,
             video_rtmd_sample: None,
             video_rtmd_frame: None,
+            inp_type_filter: None,
             selected_inp_id: None,
             selected_prv_idx: None,
             hex_file_path: None,
@@ -277,6 +280,9 @@ impl AppState {
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
         self.lens_filter = None;
+        self.inp_type_filter = None;
+        self.selected_inp_id = None;
+        self.selected_prv_idx = None;
         self.hex_slice = None;
         self.hex_error = None;
         self.hex_offset = 0;
@@ -895,14 +901,16 @@ impl AppState {
     }
 }
 
-fn load_asset_thumb_and_meta(
-    raw_path: Option<&Path>,
-    video_thumb_path: Option<&Path>,
-) -> (
+type ThumbMetaLoad = (
     Option<(u32, u32, Vec<u8>)>,
     Option<ArwMetadata>,
     Option<RgbHistogram>,
-) {
+);
+
+fn load_asset_thumb_and_meta(
+    raw_path: Option<&Path>,
+    video_thumb_path: Option<&Path>,
+) -> ThumbMetaLoad {
     if let Some(p) = raw_path {
         let Ok(meta) = ArwMetadata::open(p) else {
             return (None, None, None);
