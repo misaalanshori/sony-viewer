@@ -80,6 +80,13 @@ impl SortOrder {
     }
 }
 
+pub struct CachedPreview {
+    pub pixels: Pixels,
+    pub width: u32,
+    pub height: u32,
+    pub histogram: RgbHistogram,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeMode {
     EmbeddedPreview,
@@ -188,7 +195,10 @@ pub enum BgMessage {
         asset_id: String,
         result: Result<PathBuf, String>,
     },
-    DrivesScanned(Vec<sony_card::DetectedCard>),
+    DrivesScanned {
+        scan_gen: u64,
+        cards: Vec<sony_card::DetectedCard>,
+    },
 }
 
 pub const MAX_RECENT_CARDS: usize = 8;
@@ -268,6 +278,7 @@ pub struct AppState {
     pub loading_card: bool,
     pub detected_cards: Vec<sony_card::DetectedCard>,
     pub scanning_drives: bool,
+    pub drive_scan_gen: u64,
     pub recent_cards: Vec<PathBuf>,
     pub error_banner: Option<String>,
     pub status_line: String,
@@ -294,7 +305,7 @@ pub struct AppState {
     pub lightbox_stage_size: (f32, f32),
     pub lightbox_swipe_accum: f32,
     pub lightbox_swipe_triggered: bool,
-    pub previews: HashMap<String, (Pixels, u32, u32)>,
+    pub previews: HashMap<String, CachedPreview>,
     pub pending_previews: HashSet<String>,
     pub preview_errors: HashMap<String, String>,
     // Video player state
@@ -336,6 +347,7 @@ impl AppState {
             loading_card: false,
             detected_cards: Vec::new(),
             scanning_drives: false,
+            drive_scan_gen: 0,
             recent_cards: default_recent_cards_path()
                 .as_deref()
                 .map(load_recent_cards_from)
@@ -836,6 +848,28 @@ impl AppState {
         }
     }
 
+    pub fn active_histogram(&self, asset_id: &str) -> Option<&RgbHistogram> {
+        let key = self.preview_cache_key(asset_id);
+        self.previews
+            .get(&key)
+            .map(|p| &p.histogram)
+            .or_else(|| self.histograms.get(asset_id))
+    }
+
+    pub fn retry_failed_thumbs(&mut self) {
+        self.failed_thumbs.clear();
+        self.request_missing_thumbs();
+    }
+
+    pub fn retry_selected_preview(&mut self) {
+        let Some(asset) = self.selected_asset() else {
+            return;
+        };
+        let key = self.preview_cache_key(&asset.id);
+        self.preview_errors.remove(&key);
+        self.ensure_selected_preview();
+    }
+
     pub fn preload_selected_preview_sync(&mut self) {
         let Some(asset) = self.selected_asset().cloned() else {
             return;
@@ -860,9 +894,15 @@ impl AppState {
             if let Ok(img) = res {
                 let hist = RgbHistogram::from_rgba(&img.pixels);
                 let (w, h) = (img.width, img.height);
-                self.previews
-                    .insert(key, (Pixels::from_rgba(w, h, img.pixels), w, h));
-                self.histograms.insert(asset.id.clone(), hist);
+                self.previews.insert(
+                    key,
+                    CachedPreview {
+                        pixels: Pixels::from_rgba(w, h, img.pixels),
+                        width: w,
+                        height: h,
+                        histogram: hist,
+                    },
+                );
             }
             self.arw_metas.entry(asset.id).or_insert(m);
         }
@@ -1172,19 +1212,25 @@ impl AppState {
                     self.pending_previews.remove(&key);
                     match result {
                         Ok((w, h, rgba, hist)) => {
-                            let asset_id = key.split(':').next().unwrap_or("").to_string();
-                            self.previews
-                                .insert(key, (Pixels::from_rgba(w, h, rgba), w, h));
-                            if !asset_id.is_empty() {
-                                self.histograms.insert(asset_id, *hist);
-                            }
+                            self.previews.insert(
+                                key,
+                                CachedPreview {
+                                    pixels: Pixels::from_rgba(w, h, rgba),
+                                    width: w,
+                                    height: h,
+                                    histogram: *hist,
+                                },
+                            );
                         }
                         Err(e) => {
                             self.preview_errors.insert(key, e);
                         }
                     }
                 }
-                BgMessage::DrivesScanned(cards) => {
+                BgMessage::DrivesScanned { scan_gen, cards } => {
+                    if scan_gen != self.drive_scan_gen {
+                        continue;
+                    }
                     self.scanning_drives = false;
                     self.detected_cards = cards;
                 }
@@ -1232,12 +1278,14 @@ impl AppState {
         if self.scanning_drives {
             return;
         }
+        self.drive_scan_gen = self.drive_scan_gen.wrapping_add(1);
+        let scan_gen = self.drive_scan_gen;
         self.scanning_drives = true;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
             let cards = sony_card::detect_system_sony_cards();
-            let _ = tx.send(BgMessage::DrivesScanned(cards));
+            let _ = tx.send(BgMessage::DrivesScanned { scan_gen, cards });
             if let Some(w) = waker {
                 w();
             }
@@ -1245,6 +1293,7 @@ impl AppState {
     }
 
     pub fn scan_detected_cards_sync(&mut self) {
+        self.drive_scan_gen = self.drive_scan_gen.wrapping_add(1);
         self.scanning_drives = false;
         self.detected_cards = sony_card::detect_system_sony_cards();
     }

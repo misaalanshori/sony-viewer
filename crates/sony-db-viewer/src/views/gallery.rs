@@ -91,6 +91,18 @@ pub fn view_gallery(s: &AppState, k: &Kit) -> El {
                 .font(k.ty.small)
                 .color(k.c.text_weak),
         );
+    let filter_row = if !s.failed_thumbs.is_empty() {
+        filter_row.child(
+            Button::new(format!("Retry Thumbs ({})", s.failed_thumbs.len()))
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .on_press(|st: &mut AppState| st.retry_failed_thumbs())
+                .build(k)
+                .key("btn-retry-thumbs"),
+        )
+    } else {
+        filter_row
+    };
 
     let lenses = s.known_lenses();
     let lens_bar = if !lenses.is_empty() {

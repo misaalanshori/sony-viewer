@@ -191,7 +191,7 @@ pub fn view_inspector(s: &AppState, k: &Kit) -> El {
         .child(section_box("File & Pair Status", file_rows));
 
     // RGB Histogram
-    if let Some(hist) = s.histograms.get(&asset.id) {
+    if let Some(hist) = s.active_histogram(&asset.id) {
         content = content.child(section_box("RGB Histogram", render_histogram(hist, s.dark)));
     }
 

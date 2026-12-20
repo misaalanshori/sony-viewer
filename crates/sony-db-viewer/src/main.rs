@@ -643,10 +643,23 @@ mod tests {
             s.arw_metas.insert(stem.into(), synthetic_arw_meta(orient));
             s.histograms.insert(stem.into(), hist.clone());
             let (pw, ph) = if orient == 8 { (1080, 1616) } else { (1616, 1080) };
-            s.previews.insert(format!("{stem}:preview"), (px.clone(), pw, ph));
+            s.previews.insert(
+                format!("{stem}:preview"),
+                crate::state::CachedPreview {
+                    pixels: px.clone(),
+                    width: pw,
+                    height: ph,
+                    histogram: hist.clone(),
+                },
+            );
             s.previews.insert(
                 format!("{stem}:raw:c1:l1:wbAsShot"),
-                (px.clone(), pw, ph),
+                crate::state::CachedPreview {
+                    pixels: px.clone(),
+                    width: pw,
+                    height: ph,
+                    histogram: hist.clone(),
+                },
             );
         }
         s
@@ -1549,5 +1562,115 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         s.stop_video_player();
+    }
+
+    #[test]
+    fn out_of_order_preview_loaded_does_not_overwrite_active_histogram() {
+        let mut s = synthetic_app_state();
+        assert!(s.select_by_stem("ISA07532"));
+        s.set_nav(NavSection::Viewer);
+        s.decode_mode = DecodeMode::Arw2Raw14Bit;
+        let raw_key = s.preview_cache_key("ISA07532");
+        let jpeg_key = "ISA07532:preview".to_string();
+
+        // Red histogram for active RAW mode, blue histogram for stale EmbeddedPreview mode.
+        let hist_raw = sony_card::arw::RgbHistogram::from_rgba(&[255, 0, 0, 255]);
+        let hist_jpeg = sony_card::arw::RgbHistogram::from_rgba(&[0, 0, 255, 255]);
+
+        let _ = s.tx.send(crate::state::BgMessage::PreviewLoaded {
+            card_gen: s.card_gen,
+            key: raw_key,
+            result: Ok((1, 1, vec![255, 0, 0, 255], Box::new(hist_raw.clone()))),
+        });
+        let _ = s.tx.send(crate::state::BgMessage::PreviewLoaded {
+            card_gen: s.card_gen,
+            key: jpeg_key,
+            result: Ok((1, 1, vec![0, 0, 255, 255], Box::new(hist_jpeg))),
+        });
+        s.drain_bg();
+
+        let active = s
+            .active_histogram("ISA07532")
+            .expect("active histogram present");
+        assert_eq!(
+            active.r[255], hist_raw.r[255],
+            "late EmbeddedPreview must not overwrite active RAW histogram"
+        );
+        // Switching decode mode back to EmbeddedPreview surfaces its own cached histogram.
+        s.decode_mode = DecodeMode::EmbeddedPreview;
+        let jpeg_active = s
+            .active_histogram("ISA07532")
+            .expect("embedded preview histogram present");
+        assert_eq!(jpeg_active.b[255], 1);
+    }
+
+    #[test]
+    fn retry_selected_preview_and_failed_thumbs_clear_error_states() {
+        let mut s = synthetic_app_state();
+        assert!(s.select_by_stem("ISA07532"));
+        s.decode_mode = DecodeMode::EmbeddedPreview;
+        let key = s.preview_cache_key("ISA07532");
+        s.previews.remove(&key);
+        s.preview_errors.insert(key.clone(), "transient IO".into());
+
+        // While errored, ensure_selected_preview must not retry automatically.
+        s.ensure_selected_preview();
+        assert!(s.preview_errors.contains_key(&key));
+        assert!(!s.pending_previews.contains(&key));
+
+        // Explicit retry clears the error entry.
+        if let Some(card) = &mut s.card
+            && let Some(a) = card.assets.iter_mut().find(|a| a.id == "ISA07532")
+        {
+            a.raw_path = None;
+        }
+        s.retry_selected_preview();
+        assert!(!s.preview_errors.contains_key(&key));
+
+        s.failed_thumbs.insert("ISA07532".into());
+        s.retry_failed_thumbs();
+        assert!(s.failed_thumbs.is_empty());
+    }
+
+    #[test]
+    fn stale_drive_scan_cannot_overwrite_newer_scan() {
+        let mut s = AppState::new(None);
+        let stale_gen = s.drive_scan_gen;
+        s.scanning_drives = true;
+        // Simulate a newer sync scan completing with empty/current list.
+        s.scan_detected_cards_sync();
+        let fake_card = sony_card::DetectedCard {
+            path: PathBuf::from(r"Z:\STALE_USB"),
+            has_avf_info: true,
+            has_m4root: false,
+            has_avchd: false,
+            has_dcim: true,
+            dcim_media_count: 0,
+            summary: "stale scan".into(),
+        };
+        let _ = s.tx.send(crate::state::BgMessage::DrivesScanned {
+            scan_gen: stale_gen,
+            cards: vec![fake_card.clone()],
+        });
+        s.drain_bg();
+        assert!(
+            !s.detected_cards
+                .iter()
+                .any(|c| c.path.as_os_str() == r"Z:\STALE_USB"),
+            "stale async DrivesScanned must not overwrite newer sync scan"
+        );
+
+        // Stale scan arriving while a newer async scan is running must not clear scanning_drives.
+        s.drive_scan_gen = stale_gen + 5;
+        s.scanning_drives = true;
+        let _ = s.tx.send(crate::state::BgMessage::DrivesScanned {
+            scan_gen: stale_gen + 4,
+            cards: vec![fake_card],
+        });
+        s.drain_bg();
+        assert!(
+            s.scanning_drives,
+            "stale DrivesScanned must not clear active scanning_drives"
+        );
     }
 }

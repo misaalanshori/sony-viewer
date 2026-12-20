@@ -287,17 +287,14 @@ stateDiagram-v2
 - **Regression tests:** `stale_video_remux_result_does_not_clear_active_remux_state`, `video_remux_arriving_outside_viewer_does_not_start_playback`, `leaving_viewer_or_selecting_still_tears_down_video_state`, `remux_temp_path_distinguishes_same_stem_across_cards`, `retry_video_remux_transitions_from_failed`.
 
 ### Issue 3 — **P1**: Out-of-Order Preview/Histogram Desync & Permanent Non-Retryable Decode Failures
-- **Status:** Open
-- **Evidence:**
-  1. `state.rs:1034-1044`: Rapidly toggling `R`/`C`/`L`/`W` spawns concurrent decode threads for the same `asset_id` with different keys. Whichever finishes last blindly overwrites `self.histograms[asset_id]`, and switching back to a cached preview never updates the histogram.
-  2. `state.rs:580, 804, 1025, 1046`, `views/viewer.rs:232-238`: Failed thumbnails (`failed_thumbs`) and previews (`preview_errors`) permanently block re-fetching until card close/reopen, with no Retry button.
-- **Planned fix:** Store `CachedPreview { pixels, width, height, histogram }` per preview key; add `active_histogram(&asset_id)` falling back to thumbnail histogram; add `retry_selected_preview()` + "Retry Decode" button and `retry_failed_thumbs()`.
+- **Status:** **Resolved** (Issue 3 & 4 commit)
+- **Fix applied:** Replaced `previews` tuple with `CachedPreview { pixels, width, height, histogram }` so each decoded preview key carries its own histogram; stopped `PreviewLoaded` / `preload_selected_preview_sync` from overwriting the thumbnail-level `histograms` map; added `active_histogram(&asset_id)` (used by `views/inspector.rs`); and added `retry_selected_preview()` (plus `"Retry Decode"` button `btn-retry-preview` in `views/viewer.rs`) and `retry_failed_thumbs()` (plus `"Retry Thumbs (N)"` button `btn-retry-thumbs` in `views/gallery.rs`).
+- **Regression tests:** `out_of_order_preview_loaded_does_not_overwrite_active_histogram`, `retry_selected_preview_and_failed_thumbs_clear_error_states`.
 
 ### Issue 4 — **P1/P2**: Unversioned Drive Scanner Race
-- **Status:** Open
-- **Evidence:**
-  1. `state.rs:1050-1053, 1085-1104`: No generation counter on `BgMessage::DrivesScanned`. A stale async scan completing after `scan_detected_cards_sync()` (or after a newer async scan) overwrites `detected_cards` and clears `scanning_drives`.
-- **Planned fix:** Add `drive_scan_gen: u64` to `AppState` and `BgMessage::DrivesScanned { scan_gen, cards }`, incrementing on every sync/async scan and dropping stale completions.
+- **Status:** **Resolved** (Issue 3 & 4 commit)
+- **Fix applied:** Added monotonic `drive_scan_gen: u64` on `AppState` and changed `BgMessage::DrivesScanned` to `{ scan_gen, cards }`; incremented `drive_scan_gen` on both `scan_detected_cards_async()` and `scan_detected_cards_sync()` and discarded stale results in `drain_bg()`.
+- **Regression tests:** `stale_drive_scan_cannot_overwrite_newer_scan`.
 
 ### Issue 5 — **P2**: Selection, Gesture, DB-Filter, & Hex Offset Hygiene
 - **Status:** Open

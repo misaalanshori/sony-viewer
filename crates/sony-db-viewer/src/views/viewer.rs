@@ -149,7 +149,8 @@ fn view_photo_lightbox(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> 
                 .build(k),
         );
 
-    let stage_content = if let Some((px, iw, ih)) = preview_entry {
+    let stage_content = if let Some(entry) = preview_entry {
+        let (px, iw, ih) = (&entry.pixels, entry.width, entry.height);
         let orient = s
             .arw_metas
             .get(&asset.id)
@@ -173,7 +174,7 @@ fn view_photo_lightbox(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> 
         } else {
             620.0
         };
-        let aspect = (*iw as f32 / (*ih as f32).max(1.0)).max(0.1);
+        let aspect = (iw as f32 / (ih as f32).max(1.0)).max(0.1);
         let (base_w, base_h) = if max_w / max_h > aspect {
             (max_h * aspect, max_h)
         } else {
@@ -230,11 +231,22 @@ fn view_photo_lightbox(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> 
 
         el().size(disp_w, disp_h).child(img_box)
     } else if let Some(e) = err {
-        col().center().child(
-            text(format!("Decode error: {e}"))
-                .font(k.ty.body)
-                .color(theme::status_err(s.dark)),
-        )
+        col()
+            .center()
+            .gap(10.0)
+            .child(
+                text(format!("Decode error: {e}"))
+                    .font(k.ty.body)
+                    .color(theme::status_err(s.dark)),
+            )
+            .child(
+                Button::new("Retry Decode")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Contrast)
+                    .on_press(|st: &mut AppState| st.retry_selected_preview())
+                    .build(k)
+                    .key("btn-retry-preview"),
+            )
     } else {
         col().center().gap(6.0).child(
             text(if is_loading {
