@@ -295,14 +295,18 @@ pub fn view_inspector(s: &AppState, k: &Kit) -> El {
 
     content = content.child(section_box("Database Cross-Links", db_links));
 
-    el().key("inspector-scroll")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .px(10.0)
-        .py(10.0)
-        .child(content)
+    k.scroll_bar(
+        col()
+            .key("inspector-scroll")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .pl(10.0)
+            .pr(12.0)
+            .py(10.0)
+            .child(content),
+    )
 }
 
 fn render_histogram(hist: &RgbHistogram, dark: bool) -> El {

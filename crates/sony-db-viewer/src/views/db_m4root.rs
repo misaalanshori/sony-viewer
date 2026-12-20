@@ -216,13 +216,15 @@ pub fn view_db_m4root(s: &AppState, k: &Kit) -> El {
         ));
     }
 
-    col()
-        .key("db-m4root-scroll")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .px(16.0)
-        .py(14.0)
-        .child(content)
+    k.scroll_bar(
+        col()
+            .key("db-m4root-scroll")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .px(16.0)
+            .py(14.0)
+            .child(content),
+    )
 }

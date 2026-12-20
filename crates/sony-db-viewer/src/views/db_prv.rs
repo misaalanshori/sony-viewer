@@ -153,15 +153,17 @@ pub fn view_db_prv(s: &AppState, k: &Kit) -> El {
         );
     }
 
-    col()
-        .key("db-prv-scroll")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .px(16.0)
-        .py(14.0)
-        .gap(10.0)
-        .child(header_card)
-        .child(el().w_full().child(table))
+    k.scroll_bar(
+        col()
+            .key("db-prv-scroll")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .px(16.0)
+            .py(14.0)
+            .gap(10.0)
+            .child(header_card)
+            .child(el().w_full().child(table)),
+    )
 }

@@ -603,6 +603,7 @@ fn view_video_player(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> El
     }
 
     let mut body = col()
+        .key("viewer-video-scroll")
         .w_full()
         .h_full()
         .min_h(0.0)
@@ -617,5 +618,5 @@ fn view_video_player(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> El
     if let Some(fs) = filmstrip_el {
         body = body.child(fs);
     }
-    body.child(row().w_full().gap(10.0).child(rtmd_box).child(face_timeline))
+    k.scroll_bar(body.child(row().w_full().gap(10.0).child(rtmd_box).child(face_timeline)))
 }

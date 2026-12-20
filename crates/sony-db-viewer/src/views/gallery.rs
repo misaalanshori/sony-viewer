@@ -108,7 +108,7 @@ pub fn view_gallery(s: &AppState, k: &Kit) -> El {
 
     // Build rows of 4 cards (works cleanly in any desktop width).
     let cols = 4usize;
-    let mut grid = col().w_full().gap(10.0);
+    let mut grid = col().w_full().gap(10.0).pr(10.0);
     for chunk in indices.chunks(cols) {
         let mut r = row().w_full().gap(10.0);
         for &idx in chunk {
@@ -268,11 +268,14 @@ pub fn view_gallery(s: &AppState, k: &Kit) -> El {
         .gap(10.0)
         .child(top)
         .child(
-            el().key("gallery-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(grid),
+            k.scroll_bar(
+                col()
+                    .key("gallery-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(grid),
+            ),
         )
 }

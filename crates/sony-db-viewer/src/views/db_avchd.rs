@@ -118,13 +118,15 @@ pub fn view_db_avchd(s: &AppState, k: &Kit) -> El {
         .child(kv("STREAM files", av.stream_files.len().to_string()));
     content = content.child(section("AVCHD Folders", dirs));
 
-    col()
-        .key("db-avchd-scroll")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .px(16.0)
-        .py(14.0)
-        .child(content)
+    k.scroll_bar(
+        col()
+            .key("db-avchd-scroll")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .px(16.0)
+            .py(14.0)
+            .child(content),
+    )
 }

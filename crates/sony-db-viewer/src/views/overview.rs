@@ -310,42 +310,44 @@ pub fn view_overview(s: &AppState, k: &Kit) -> El {
         );
     }
 
-    col()
-        .key("overview-scroll")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .px(16.0)
-        .py(16.0)
-        .gap(12.0)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(
-                    col()
-                        .gap(2.0)
-                        .child(
-                            text(format!("{model} Memory Card"))
-                                .font(k.ty.body_medium)
-                                .color(k.c.text_strong),
-                        )
-                        .child(
-                            text(format!(
-                                "Root: {}  ·  DB UUID: {uuid}",
-                                card.root.display()
-                            ))
-                            .font(k.ty.small)
-                            .color(k.c.text_weak),
-                        ),
-                ),
-        )
-        .child(kpi_row)
-        .child(integrity_card)
-        .child(storage_col)
-        .child(inv_col)
+    k.scroll_bar(
+        col()
+            .key("overview-scroll")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .px(16.0)
+            .py(16.0)
+            .gap(12.0)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        col()
+                            .gap(2.0)
+                            .child(
+                                text(format!("{model} Memory Card"))
+                                    .font(k.ty.body_medium)
+                                    .color(k.c.text_strong),
+                            )
+                            .child(
+                                text(format!(
+                                    "Root: {}  ·  DB UUID: {uuid}",
+                                    card.root.display()
+                                ))
+                                .font(k.ty.small)
+                                .color(k.c.text_weak),
+                            ),
+                    ),
+            )
+            .child(kpi_row)
+            .child(integrity_card)
+            .child(storage_col)
+            .child(inv_col),
+    )
 }
 
 pub fn view_hex_inspector(s: &AppState, k: &Kit) -> El {
@@ -423,21 +425,24 @@ pub fn view_hex_inspector(s: &AppState, k: &Kit) -> El {
         .gap(10.0)
         .child(header)
         .child(
-            el().key("hex-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .px(12.0)
-                .py(12.0)
-                .radius(8.0)
-                .fill(theme::card_surface(s.dark))
-                .border(1.0, theme::card_border(s.dark))
-                .child(
-                    text(dump_text)
-                        .font(k.ty.mono)
-                        .color(k.c.text_strong)
-                        .wrap(),
-                ),
+            k.scroll_bar(
+                col()
+                    .key("hex-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .px(12.0)
+                    .py(12.0)
+                    .radius(8.0)
+                    .fill(theme::card_surface(s.dark))
+                    .border(1.0, theme::card_border(s.dark))
+                    .child(
+                        text(dump_text)
+                            .font(k.ty.mono)
+                            .color(k.c.text_strong)
+                            .wrap(),
+                    ),
+            ),
         )
 }

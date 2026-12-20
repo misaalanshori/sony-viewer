@@ -118,15 +118,17 @@ pub fn view_db_int(s: &AppState, k: &Kit) -> El {
         );
     }
 
-    col()
-        .key("db-int-scroll")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .px(16.0)
-        .py(14.0)
-        .gap(10.0)
-        .child(summary)
-        .child(slack_col)
+    k.scroll_bar(
+        col()
+            .key("db-int-scroll")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .px(16.0)
+            .py(14.0)
+            .gap(10.0)
+            .child(summary)
+            .child(slack_col),
+    )
 }

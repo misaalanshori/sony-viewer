@@ -270,4 +270,57 @@ mod tests {
             assert_eq!(s.hex_offset, 0);
         }
     }
+
+    #[test]
+    fn gallery_and_other_panes_scroll_with_mouse_wheel() {
+        let path = AppState::default_card_path();
+        if path.is_none() {
+            return;
+        }
+        let assert_scrolls = |rt: &mut Runtime<AppState>, key: &str, min_max: f64, dy: f32| {
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            let max_y = rt.scroll_max_f64(key).map(|(_, m)| m).unwrap_or(0.0);
+            assert!(
+                max_y > min_max,
+                "expected {key} scroll_max > {min_max}, got {max_y}"
+            );
+            let info = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element {key}"));
+            let cx = info.rect[0] + info.rect[2] * 0.5;
+            let cy = info.rect[1] + info.rect[3] * 0.5;
+            rt.wheel(cx, cy, dy);
+            for _ in 0..10 {
+                rt.frame(1.0 / 60.0);
+            }
+            let off_y = rt.scroll_offset_f64(key).map(|(_, o)| o).unwrap_or(0.0);
+            assert!(
+                off_y > 10.0,
+                "expected {key} to scroll after wheel({dy}) at ({cx},{cy}), got offset {off_y} (max {max_y})"
+            );
+        };
+
+        let mut s_gallery = AppState::new(path.clone());
+        s_gallery.nav = NavSection::Gallery;
+        s_gallery.preload_thumbs_sync(4);
+        let mut rt_gallery =
+            Runtime::new(s_gallery, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
+        assert_scrolls(&mut rt_gallery, "gallery-scroll", 500.0, -240.0);
+        assert_scrolls(&mut rt_gallery, "inspector-scroll", 0.0, -120.0);
+
+        let mut s_overview = AppState::new(path.clone());
+        s_overview.nav = NavSection::Overview;
+        let mut rt_overview =
+            Runtime::new(s_overview, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
+        assert_scrolls(&mut rt_overview, "overview-scroll", 0.0, -120.0);
+
+        let mut s_inp = AppState::new(path);
+        s_inp.nav = NavSection::DbInp;
+        let mut rt_inp = Runtime::new(s_inp, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
+        assert_scrolls(&mut rt_inp, "db-inp-scroll", 0.0, -120.0);
+        assert_scrolls(&mut rt_inp, "db-inp-list-scroll", 0.0, -120.0);
+    }
 }

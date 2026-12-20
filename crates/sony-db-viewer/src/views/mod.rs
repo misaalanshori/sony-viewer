@@ -1,4 +1,4 @@
-use rune::{Cx, El, Icon, col, el, row, text};
+use rune::{Cx, El, Icon, col, row, text};
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarSection, SplitView, Toolbar};
 use rune_kit::{Button, ButtonVariant, ControlSize};
 
@@ -172,7 +172,7 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(el().grow(1.0).min_h(0.0).w_full().child(main_content))
+        .child(col().grow(1.0).min_h(0.0).w_full().child(main_content))
         .child(status_bar);
 
     let inspector_content = inspector::view_inspector(s, &k);

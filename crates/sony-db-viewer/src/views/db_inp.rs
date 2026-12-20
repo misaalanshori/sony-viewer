@@ -1,4 +1,4 @@
-use rune::{Color, El, ScrollSpec, col, el, row, text};
+use rune::{Color, El, ScrollSpec, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use sony_card::avf_inp::{InpRecord, InpRecordBody};
 use sony_card::{SonyTimestamp, format_bytes, format_duration_ms};
@@ -302,60 +302,71 @@ pub fn view_db_inp(s: &AppState, k: &Kit) -> El {
         }
     }
 
-    col()
-        .key("db-inp-scroll")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .px(16.0)
-        .py(14.0)
-        .gap(10.0)
-        .child(section("AVIN0001.INP / .BNP Header", hdr_rows))
-        .child(section("0x0021 Codec Profiles", prof_col))
-        .child(section(
-            "Shadow / Historical Database Sessions",
-            shadow_col,
-        ))
-        .child(
-            col()
-                .w_full()
-                .px(12.0)
-                .py(12.0)
-                .gap(8.0)
-                .radius(8.0)
-                .fill(theme::card_surface(s.dark))
-                .border(1.0, theme::card_border(s.dark))
-                .child(
-                    text(format!("Active Record Browser ({} shown)", filtered.len()))
-                        .font(k.ty.body_medium)
-                        .color(k.c.text_strong),
-                )
-                .child(filter_bar)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(10.0)
-                        .child(
-                            el().grow(1.2)
-                                .min_w(0.0)
-                                .h(340.0)
-                                .scroll(ScrollSpec { stick_bottom: false })
-                                .child(list_col),
-                        )
-                        .child(
-                            el().grow(1.0)
-                                .min_w(0.0)
-                                .h(340.0)
-                                .scroll(ScrollSpec { stick_bottom: false })
-                                .px(10.0)
-                                .py(8.0)
-                                .radius(6.0)
-                                .fill(theme::subtle_surface(s.dark))
-                                .child(detail_panel),
-                        ),
-                ),
-        )
+    k.scroll_bar(
+        col()
+            .key("db-inp-scroll")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .px(16.0)
+            .py(14.0)
+            .gap(10.0)
+            .child(section("AVIN0001.INP / .BNP Header", hdr_rows))
+            .child(section("0x0021 Codec Profiles", prof_col))
+            .child(section(
+                "Shadow / Historical Database Sessions",
+                shadow_col,
+            ))
+            .child(
+                col()
+                    .w_full()
+                    .px(12.0)
+                    .py(12.0)
+                    .gap(8.0)
+                    .radius(8.0)
+                    .fill(theme::card_surface(s.dark))
+                    .border(1.0, theme::card_border(s.dark))
+                    .child(
+                        text(format!("Active Record Browser ({} shown)", filtered.len()))
+                            .font(k.ty.body_medium)
+                            .color(k.c.text_strong),
+                    )
+                    .child(filter_bar)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(10.0)
+                            .child(
+                                k.scroll_bar(
+                                    col()
+                                        .key("db-inp-list-scroll")
+                                        .grow(1.2)
+                                        .min_w(0.0)
+                                        .h(340.0)
+                                        .scroll(ScrollSpec { stick_bottom: false })
+                                        .pr(8.0)
+                                        .child(list_col),
+                                ),
+                            )
+                            .child(
+                                k.scroll_bar(
+                                    col()
+                                        .key("db-inp-detail-scroll")
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .h(340.0)
+                                        .scroll(ScrollSpec { stick_bottom: false })
+                                        .px(10.0)
+                                        .py(8.0)
+                                        .radius(6.0)
+                                        .fill(theme::subtle_surface(s.dark))
+                                        .child(detail_panel),
+                                ),
+                            ),
+                    ),
+            ),
+    )
 }
 
 fn render_record_detail(rec: &InpRecord, s: &AppState, k: &Kit) -> El {
