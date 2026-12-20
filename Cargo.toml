@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/sony-card",
+    "crates/sony-db-viewer",
 ]
 
 [workspace.package]
@@ -11,5 +12,8 @@ version = "0.1.0"
 
 [workspace.dependencies]
 roxmltree = "0.20"
+rune = { git = "https://github.com/anomalyco/rune", rev = "974f808cfceb4dee911c2a258c42007a3c206d69" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "974f808cfceb4dee911c2a258c42007a3c206d69" }
+sony-card = { path = "crates/sony-card" }
 thiserror = "2"
 zune-jpeg = "0.4"
