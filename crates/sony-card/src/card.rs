@@ -125,6 +125,13 @@ use crate::avf_inp::{BitmapRecord, InpRecordBody};
 
 impl SonyCard {
     pub fn open(root: &Path) -> Result<Self, SonyError> {
+        let meta = std::fs::metadata(root)?;
+        if !meta.is_dir() {
+            return Err(SonyError::InvalidFormat(format!(
+                "{} is not a directory",
+                root.display()
+            )));
+        }
         let avf_dir = root.join("AVF_INFO");
         let inp_path = avf_dir.join("AVIN0001.INP");
         let bnp_path = avf_dir.join("AVIN0001.BNP");
@@ -625,6 +632,21 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<CardFileEntry>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_nonexistent_and_non_directory_root() {
+        let missing = std::env::temp_dir().join("sony_card_definitely_missing_dir_xyz");
+        assert!(SonyCard::open(&missing).is_err());
+
+        let file_path = std::env::temp_dir().join(format!(
+            "sony_card_not_a_dir_{}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&file_path, b"not a directory").unwrap();
+        let res = SonyCard::open(&file_path);
+        let _ = std::fs::remove_file(&file_path);
+        assert!(res.is_err());
+    }
 
     #[test]
     fn opens_synthetic_card_and_reports_deleted_jpg_and_orphan() {

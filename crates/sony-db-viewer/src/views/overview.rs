@@ -6,22 +6,6 @@ use crate::state::AppState;
 use crate::theme;
 
 pub fn view_overview(s: &AppState, k: &Kit) -> El {
-    if let Some(err) = &s.error_banner {
-        return col()
-            .w_full()
-            .h_full()
-            .center()
-            .gap(8.0)
-            .px(24.0)
-            .py(24.0)
-            .child(
-                text("Could not open memory card")
-                    .font(k.ty.body_medium)
-                    .color(theme::status_err(s.dark)),
-            )
-            .child(text(err).font(k.ty.body).color(k.c.text_weak).wrap());
-    }
-
     let Some(card) = &s.card else {
         return col()
             .w_full()

@@ -277,14 +277,9 @@ stateDiagram-v2
 ## 4. Confirmed Reachable Invalid States & Bugs (Prioritized)
 
 ### Issue 1 — **P0**: Unversioned Card Session Lifecycle, Split-Brain Load State, Cross-Card Cache Poisoning, & Hidden Error Banner
-- **Status:** Open
-- **Evidence:**
-  1. `state.rs:351-407, 1006-1013`: No `card_gen` on `BgMessage::CardLoaded`; closing a card or opening Card B does not discard late `CardLoaded(A)`. Result: resurrects closed card, overwrites Card B, or clobbers B's loading flag and injects A's error banner.
-  2. `state.rs:355-362, 596-613, 814-840, 1014-1049, 1115-1122`: No `card_gen` on `ThumbLoaded` / `PreviewLoaded`. Because Sony cards reuse IDs (`still-ISA07532`, `vid-C0001`), Card A's pixels/EXIF/histogram/errors silently poison Card B or populate caches when `card == None`.
-  3. `state.rs:351-395, main.rs:73-74`: `load_card_sync_or_async` overwrites `card_path` and clears caches **without clearing `self.card`**. While Card B loads (or if opening B fails!), `self.card` still holds A, `self.card_path` points to B, and `poll()` spawns thumbnail workers for A.
-  4. `views/home.rs:272-286` vs `views/mod.rs:216-221`: `error_banner` is only rendered in `Home` (and `Overview`), so failing to open a folder via toolbar "Open Card…" from `Gallery` / `Viewer` / DB views shows no error message.
-  5. `state.rs:289, 343-347`: `AppState::new(Some(nonexistent))` leaves `card_path = Some(nonexistent)` with `card = None` and `error_banner = None`.
-- **Planned fix:** Add `card_gen: u64` to `AppState` and session-scoped `BgMessage` variants; extract `clear_card_session_state()`; clear `card_path` on failure; run `load_card_sync_or_async(p, false)` for any `Some(p)` in `AppState::new`; render dismissible error banner in `views/mod.rs` for all non-Home views.
+- **Status:** **Resolved** (Issue 1 commit)
+- **Fix applied:** Added monotonic `card_gen: u64` on `AppState` and session-scoped `BgMessage` variants (`CardLoaded`, `ThumbLoaded`, `PreviewLoaded`, `VideoRemuxed`); extracted `clear_card_session_state()` called by both `load_card_sync_or_async` and `close_card` (pausing any video player, clearing `self.card`, `card_path`, caches, and `gallery_pinch_accum`); cleared `card_path` on open error; routed any `Some(initial_path)` through `load_card_sync_or_async(p, false)` in `AppState::new`; added a shared dismissible `global-error-banner` (`btn-dismiss-error`) in `views/mod.rs` for all non-Home views (removing the duplicate early return in `views/overview.rs`); and fixed `SonyCard::open` (`crates/sony-card/src/card.rs:127`) which previously returned `Ok(empty card)` for nonexistent paths or regular files by checking `std::fs::metadata(root)?.is_dir()`.
+- **Regression tests:** `rejects_nonexistent_and_non_directory_root` (`sony-card`), `stale_card_loaded_after_close_does_not_resurrect_card`, `out_of_order_card_loaded_does_not_overwrite_newer_card_or_error`, `stale_thumb_and_preview_messages_cannot_poison_new_card_or_closed_state`, `failed_open_clears_old_card_and_shows_error_in_non_home_views`, `app_state_new_with_nonexistent_path_surfaces_error_and_clears_card_path`.
 
 ### Issue 2 — **P0/P1**: Video Player Zombie Playback, Stringly-Typed/Racy FFmpeg Remux State, & Cross-Card Temp Collision
 - **Status:** Open

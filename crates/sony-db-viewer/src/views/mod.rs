@@ -213,10 +213,43 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         NavSection::HexViewer => overview::view_hex_inspector(s, &k),
     };
 
-    let main_col = col()
-        .w_full()
-        .h_full()
-        .min_h(0.0)
+    let mut main_col = col().w_full().h_full().min_h(0.0);
+    if let Some(err) = &s.error_banner
+        && s.nav != NavSection::Home
+    {
+        main_col = main_col.child(
+            row()
+                .key("global-error-banner")
+                .w_full()
+                .px(12.0)
+                .py(7.0)
+                .gap(8.0)
+                .items_center()
+                .fill(theme::subtle_surface(s.dark))
+                .border(1.0, theme::status_warn(s.dark))
+                .child(
+                    text("ERROR")
+                        .font(k.ty.small_medium)
+                        .color(theme::status_warn(s.dark)),
+                )
+                .child(
+                    text(err)
+                        .font(k.ty.small)
+                        .color(k.c.text_strong)
+                        .grow(1.0)
+                        .wrap(),
+                )
+                .child(
+                    Button::new("Dismiss")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|st: &mut AppState| st.error_banner = None)
+                        .build(&k)
+                        .key("btn-dismiss-error"),
+                ),
+        );
+    }
+    main_col = main_col
         .child(col().grow(1.0).min_h(0.0).w_full().child(main_content))
         .child(status_bar);
 

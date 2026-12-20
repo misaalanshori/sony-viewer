@@ -1305,4 +1305,121 @@ mod tests {
         let a11y = format!("{}", rt.accessibility_json());
         assert!(a11y.contains("Media Gallery"));
     }
+
+    #[test]
+    fn stale_card_loaded_after_close_does_not_resurrect_card() {
+        let mut s = AppState::new(None);
+        let stale_gen = s.card_gen;
+        let stale_card = synthetic_app_state().card.expect("synthetic card");
+        let stale_path = stale_card.root.clone();
+        s.close_card();
+        let _ = s.tx.send(crate::state::BgMessage::CardLoaded {
+            card_gen: stale_gen,
+            path: stale_path,
+            result: Ok(Box::new(stale_card)),
+        });
+        s.drain_bg();
+        assert!(s.card.is_none(), "stale CardLoaded must not resurrect closed card");
+        assert_eq!(s.nav, NavSection::Home);
+        assert!(!s.loading_card);
+    }
+
+    #[test]
+    fn out_of_order_card_loaded_does_not_overwrite_newer_card_or_error() {
+        let mut s = synthetic_app_state();
+        s.card_gen = 2;
+        let stale_gen = 1;
+        let card_b_root = s.card.as_ref().unwrap().root.clone();
+        let mut card_a = s.card.clone().unwrap();
+        card_a.root = PathBuf::from(r"Z:\CARD_A_STALE");
+        s.loading_card = true;
+
+        let _ = s.tx.send(crate::state::BgMessage::CardLoaded {
+            card_gen: stale_gen,
+            path: card_a.root.clone(),
+            result: Ok(Box::new(card_a)),
+        });
+        let _ = s.tx.send(crate::state::BgMessage::CardLoaded {
+            card_gen: stale_gen,
+            path: PathBuf::from(r"Z:\CARD_A_ERR"),
+            result: Err("stale failure".into()),
+        });
+        s.drain_bg();
+
+        assert_eq!(
+            s.card.as_ref().map(|c| c.root.clone()),
+            Some(card_b_root),
+            "stale CardLoaded must not overwrite newer card"
+        );
+        assert!(
+            s.error_banner.is_none(),
+            "stale CardLoaded error must not leak onto active card"
+        );
+    }
+
+    #[test]
+    fn stale_thumb_and_preview_messages_cannot_poison_new_card_or_closed_state() {
+        let mut s = AppState::new(None);
+        let stale_gen = s.card_gen;
+        s.close_card();
+        let hist = sony_card::arw::RgbHistogram::from_rgba(&[0, 0, 0, 255]);
+        let _ = s.tx.send(crate::state::BgMessage::ThumbLoaded {
+            card_gen: stale_gen,
+            asset_id: "still-ISA07532".into(),
+            pixels: Some((1, 1, vec![255, 0, 0, 255])),
+            arw_meta: Some(Box::new(synthetic_arw_meta(1))),
+            histogram: Some(Box::new(hist.clone())),
+        });
+        let _ = s.tx.send(crate::state::BgMessage::PreviewLoaded {
+            card_gen: stale_gen,
+            key: "still-ISA07532:preview".into(),
+            result: Ok((1, 1, vec![0, 255, 0, 255], Box::new(hist))),
+        });
+        let _ = s.tx.send(crate::state::BgMessage::PreviewLoaded {
+            card_gen: stale_gen,
+            key: "still-ISA07533:preview".into(),
+            result: Err("stale decode err".into()),
+        });
+        s.drain_bg();
+
+        assert!(s.thumbs.is_empty(), "stale thumb poisoned closed state");
+        assert!(s.arw_metas.is_empty(), "stale meta poisoned closed state");
+        assert!(s.histograms.is_empty(), "stale histogram poisoned closed state");
+        assert!(s.previews.is_empty(), "stale preview poisoned closed state");
+        assert!(s.preview_errors.is_empty(), "stale preview error poisoned closed state");
+    }
+
+    #[test]
+    fn failed_open_clears_old_card_and_shows_error_in_non_home_views() {
+        let mut s = synthetic_app_state();
+        s.nav = NavSection::Gallery;
+        let missing = PathBuf::from(r"Z:\__nonexistent_sony_card_issue1__");
+        s.load_card_sync_or_async(missing, false);
+
+        assert!(s.card.is_none(), "failed open must clear previous card");
+        assert!(s.card_path.is_none(), "failed open must clear card_path");
+        assert!(s.hex_file_path.is_none(), "failed open must clear hex_file_path");
+        assert!(s.error_banner.is_some(), "failed open must set error_banner");
+
+        let mut rt = Runtime::new(s, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let a11y = format!("{}", rt.accessibility_json());
+        assert!(
+            a11y.contains("Failed to open"),
+            "error banner must be visible in Gallery view, got: {a11y}"
+        );
+        rt.click("btn-dismiss-error");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.error_banner.is_none());
+    }
+
+    #[test]
+    fn app_state_new_with_nonexistent_path_surfaces_error_and_clears_card_path() {
+        let missing = PathBuf::from(r"Z:\__nonexistent_sony_card_cli__");
+        let s = AppState::new(Some(missing));
+        assert!(s.card.is_none());
+        assert!(s.card_path.is_none(), "phantom card_path must not remain");
+        assert!(s.error_banner.is_some(), "missing CLI path must surface error");
+    }
 }

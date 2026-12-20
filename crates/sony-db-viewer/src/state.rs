@@ -128,20 +128,24 @@ pub fn transform_face_box(
 
 pub enum BgMessage {
     CardLoaded {
+        card_gen: u64,
         path: PathBuf,
         result: Result<Box<SonyCard>, String>,
     },
     ThumbLoaded {
+        card_gen: u64,
         asset_id: String,
         pixels: Option<(u32, u32, Vec<u8>)>,
         arw_meta: Option<Box<ArwMetadata>>,
         histogram: Option<Box<RgbHistogram>>,
     },
     PreviewLoaded {
+        card_gen: u64,
         key: String,
         result: Result<(u32, u32, Vec<u8>, Box<RgbHistogram>), String>,
     },
     VideoRemuxed {
+        card_gen: u64,
         asset_id: String,
         result: Result<PathBuf, String>,
     },
@@ -219,6 +223,7 @@ pub struct AppState {
     pub sidebar: PaneState,
     pub inspector: PaneState,
     pub nav: NavSection,
+    pub card_gen: u64,
     pub card_path: Option<PathBuf>,
     pub card: Option<SonyCard>,
     pub loading_card: bool,
@@ -286,7 +291,8 @@ impl AppState {
             sidebar: PaneState::new(226.0).range(180.0, 320.0),
             inspector: PaneState::new(300.0).range(250.0, 440.0),
             nav: NavSection::Home,
-            card_path: initial_path.clone(),
+            card_gen: 0,
+            card_path: None,
             card: None,
             loading_card: false,
             detected_cards: Vec::new(),
@@ -340,18 +346,25 @@ impl AppState {
             tx,
             rx,
         };
-        if let Some(p) = initial_path
-            && p.exists()
-        {
+        if let Some(p) = initial_path {
             s.load_card_sync_or_async(p, false);
         }
         s
     }
 
-    pub fn load_card_sync_or_async(&mut self, path: PathBuf, async_mode: bool) {
-        self.card_path = Some(path.clone());
+    fn clear_card_session_state(&mut self) {
+        if let Some(p) = &self.video_player {
+            p.pause();
+        }
+        self.card = None;
+        self.card_path = None;
+        self.loading_card = false;
         self.error_banner = None;
         self.selected_asset_idx = None;
+        self.media_filter = MediaFilter::All;
+        self.lens_filter = None;
+        self.search = TextEdit::new("");
+        self.gallery_pinch_accum = 0.0;
         self.thumbs.clear();
         self.arw_metas.clear();
         self.histograms.clear();
@@ -365,25 +378,35 @@ impl AppState {
         self.video_filmstrip = None;
         self.video_remuxing = false;
         self.video_remuxed_note = None;
+        self.video_last_time = 0.0;
         self.video_rtmd_sample = None;
         self.video_rtmd_frame = None;
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
         self.lightbox_swipe_accum = 0.0;
         self.lightbox_swipe_triggered = false;
-        self.lens_filter = None;
         self.inp_type_filter = None;
         self.selected_inp_id = None;
         self.selected_prv_idx = None;
+        self.hex_file_path = None;
+        self.hex_file_label.clear();
+        self.hex_offset = 0;
         self.hex_slice = None;
         self.hex_error = None;
-        self.hex_offset = 0;
+    }
+
+    pub fn load_card_sync_or_async(&mut self, path: PathBuf, async_mode: bool) {
+        self.card_gen = self.card_gen.wrapping_add(1);
+        let card_gen = self.card_gen;
+        self.clear_card_session_state();
+        self.card_path = Some(path.clone());
 
         if !async_mode {
             match SonyCard::open(&path) {
                 Ok(card) => self.apply_loaded_card(path, card),
                 Err(e) => {
                     self.loading_card = false;
+                    self.card_path = None;
                     self.error_banner = Some(format!("Failed to open {}: {e}", path.display()));
                     self.status_line = "Open failed".into();
                 }
@@ -399,7 +422,11 @@ impl AppState {
             let result = SonyCard::open(&path)
                 .map(Box::new)
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BgMessage::CardLoaded { path, result });
+            let _ = tx.send(BgMessage::CardLoaded {
+                card_gen,
+                path,
+                result,
+            });
             if let Some(w) = waker {
                 w();
             }
@@ -419,7 +446,7 @@ impl AppState {
         if !card.assets.is_empty() {
             self.selected_asset_idx = Some(0);
             self.nav = NavSection::Gallery;
-        } else if self.nav == NavSection::Home {
+        } else if matches!(self.nav, NavSection::Home | NavSection::Viewer) {
             self.nav = NavSection::Overview;
         }
         let rec_path = default_recent_cards_path();
@@ -593,6 +620,7 @@ impl AppState {
                 to_load.push((a.id.clone(), a.raw_path.clone(), a.video_thumb_path.clone()));
             }
         }
+        let card_gen = self.card_gen;
         for (id, raw_p, vid_t) in to_load {
             self.pending_thumbs.insert(id.clone());
             let tx = self.tx.clone();
@@ -600,6 +628,7 @@ impl AppState {
             std::thread::spawn(move || {
                 let (px, meta, hist) = load_asset_thumb_and_meta(raw_p.as_deref(), vid_t.as_deref());
                 let _ = tx.send(BgMessage::ThumbLoaded {
+                    card_gen,
                     asset_id: id,
                     pixels: px,
                     arw_meta: meta.map(Box::new),
@@ -812,6 +841,7 @@ impl AppState {
         let raw_opts = self.raw_opts;
         let cached_meta = self.arw_metas.get(&asset.id).cloned();
         self.pending_previews.insert(key.clone());
+        let card_gen = self.card_gen;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
@@ -832,7 +862,11 @@ impl AppState {
                 let hist = RgbHistogram::from_rgba(&img.pixels);
                 Ok((img.width, img.height, img.pixels, Box::new(hist)))
             })();
-            let _ = tx.send(BgMessage::PreviewLoaded { key, result });
+            let _ = tx.send(BgMessage::PreviewLoaded {
+                card_gen,
+                key,
+                result,
+            });
             if let Some(w) = waker {
                 w();
             }
@@ -882,6 +916,7 @@ impl AppState {
     fn start_video_remux(&mut self, asset_id: String, src_path: PathBuf, stem: String) {
         self.video_remuxing = true;
         self.video_remuxed_note = Some("Remuxing XAVC S LPCM audio → AAC for Windows playback…".into());
+        let card_gen = self.card_gen;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
@@ -924,6 +959,7 @@ impl AppState {
                     })
             };
             let _ = tx.send(BgMessage::VideoRemuxed {
+                card_gen,
                 asset_id,
                 result: res,
             });
@@ -1003,20 +1039,35 @@ impl AppState {
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
             match msg {
-                BgMessage::CardLoaded { path, result } => match result {
-                    Ok(card) => self.apply_loaded_card(path, *card),
-                    Err(e) => {
-                        self.loading_card = false;
-                        self.error_banner = Some(format!("Failed to open {}: {e}", path.display()));
-                        self.status_line = "Open failed".into();
+                BgMessage::CardLoaded {
+                    card_gen,
+                    path,
+                    result,
+                } => {
+                    if card_gen != self.card_gen {
+                        continue;
                     }
-                },
+                    match result {
+                        Ok(card) => self.apply_loaded_card(path, *card),
+                        Err(e) => {
+                            self.loading_card = false;
+                            self.card_path = None;
+                            self.error_banner =
+                                Some(format!("Failed to open {}: {e}", path.display()));
+                            self.status_line = "Open failed".into();
+                        }
+                    }
+                }
                 BgMessage::ThumbLoaded {
+                    card_gen,
                     asset_id,
                     pixels,
                     arw_meta,
                     histogram,
                 } => {
+                    if card_gen != self.card_gen || self.card.is_none() {
+                        continue;
+                    }
                     self.pending_thumbs.remove(&asset_id);
                     if let Some((w, h, rgba)) = pixels {
                         self.thumbs
@@ -1031,7 +1082,14 @@ impl AppState {
                         self.histograms.insert(asset_id, *h);
                     }
                 }
-                BgMessage::PreviewLoaded { key, result } => {
+                BgMessage::PreviewLoaded {
+                    card_gen,
+                    key,
+                    result,
+                } => {
+                    if card_gen != self.card_gen || self.card.is_none() {
+                        continue;
+                    }
                     self.pending_previews.remove(&key);
                     match result {
                         Ok((w, h, rgba, hist)) => {
@@ -1051,7 +1109,14 @@ impl AppState {
                     self.scanning_drives = false;
                     self.detected_cards = cards;
                 }
-                BgMessage::VideoRemuxed { asset_id, result } => {
+                BgMessage::VideoRemuxed {
+                    card_gen,
+                    asset_id,
+                    result,
+                } => {
+                    if card_gen != self.card_gen {
+                        continue;
+                    }
                     self.video_remuxing = false;
                     if self.video_asset_id.as_deref() == Some(asset_id.as_str()) {
                         match result {
@@ -1104,42 +1169,8 @@ impl AppState {
     }
 
     pub fn close_card(&mut self) {
-        self.card = None;
-        self.card_path = None;
-        self.loading_card = false;
-        self.error_banner = None;
-        self.selected_asset_idx = None;
-        self.media_filter = MediaFilter::All;
-        self.lens_filter = None;
-        self.search = TextEdit::new("");
-        self.thumbs.clear();
-        self.arw_metas.clear();
-        self.histograms.clear();
-        self.pending_thumbs.clear();
-        self.failed_thumbs.clear();
-        self.previews.clear();
-        self.pending_previews.clear();
-        self.preview_errors.clear();
-        self.video_asset_id = None;
-        self.video_player = None;
-        self.video_filmstrip = None;
-        self.video_remuxing = false;
-        self.video_remuxed_note = None;
-        self.video_last_time = 0.0;
-        self.video_rtmd_sample = None;
-        self.video_rtmd_frame = None;
-        self.zoom = 1.0;
-        self.pan = (0.0, 0.0);
-        self.lightbox_swipe_accum = 0.0;
-        self.lightbox_swipe_triggered = false;
-        self.inp_type_filter = None;
-        self.selected_inp_id = None;
-        self.selected_prv_idx = None;
-        self.hex_file_path = None;
-        self.hex_file_label.clear();
-        self.hex_offset = 0;
-        self.hex_slice = None;
-        self.hex_error = None;
+        self.card_gen = self.card_gen.wrapping_add(1);
+        self.clear_card_session_state();
         self.nav = NavSection::Home;
         self.status_line = "Ready — open a Sony camera memory card folder".into();
     }
