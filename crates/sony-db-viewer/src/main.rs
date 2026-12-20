@@ -681,4 +681,38 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.gallery_cols, 2);
     }
+
+    #[test]
+    fn touch_edge_swipes_reveal_closed_sidebar_and_inspector() {
+        let path = sample_card_path();
+        if path.is_none() {
+            return;
+        }
+        let mut s = AppState::new(path);
+        s.nav = NavSection::Gallery;
+        s.sidebar.set_open(false);
+        s.inspector.set_open(false);
+        let mut rt = Runtime::new(s, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.sidebar.is_open());
+        assert!(!rt.state.inspector.is_open());
+
+        // Left edge swipe inward reveals Sidebar
+        rt.touch(1, rune::TouchPhase::Started, 6.0, 400.0, 0.0);
+        rt.touch(1, rune::TouchPhase::Moved, 90.0, 400.0, 0.02);
+        rt.touch(1, rune::TouchPhase::Ended, 90.0, 400.0, 0.04);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.sidebar.is_open(), "expected left edge swipe to open sidebar");
+
+        // Right edge swipe inward reveals Inspector
+        rt.touch(2, rune::TouchPhase::Started, 1354.0, 400.0, 0.10);
+        rt.touch(2, rune::TouchPhase::Moved, 1260.0, 400.0, 0.12);
+        rt.touch(2, rune::TouchPhase::Ended, 1260.0, 400.0, 0.14);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.inspector.is_open(),
+            "expected right edge swipe to open inspector"
+        );
+    }
 }
