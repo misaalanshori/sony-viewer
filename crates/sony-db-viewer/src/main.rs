@@ -149,7 +149,13 @@ mod tests {
     use crate::state::MediaFilter;
     use rune::{Env, Runtime};
 
-    fn sample_card_path() -> Option<PathBuf> {
+    fn real_card_path() -> Option<PathBuf> {
+        if let Ok(env_dir) = std::env::var("SONY_CARD_TEST_DIR") {
+            let p = PathBuf::from(env_dir);
+            if p.join("AVF_INFO").exists() || p.join("DCIM").exists() {
+                return Some(p);
+            }
+        }
         let d = std::path::Path::new(r"D:\");
         if d.join("AVF_INFO").exists() || d.join("DCIM").exists() {
             Some(d.to_path_buf())
@@ -158,16 +164,500 @@ mod tests {
         }
     }
 
+    fn synthetic_arw_meta(orientation: u16) -> sony_card::arw::ArwMetadata {
+        let mut maker_tags = Vec::new();
+        for (k, v) in [
+            ("ImageQuality", "6"),
+            ("CreativeStyle", "Standard"),
+            ("DynamicRangeOptimizer", "3"),
+            ("ImageStabilization", "1"),
+            ("ColorMode", "0"),
+            ("ExposureMode", "7"),
+            ("FlashLevel", "0"),
+            ("WhiteBalance", "0"),
+        ] {
+            maker_tags.push((k.to_string(), v.to_string()));
+        }
+        sony_card::arw::ArwMetadata {
+            make: "SONY".into(),
+            model: "ILCE-6400".into(),
+            software: "ILCE-6400 v2.00".into(),
+            orientation,
+            date_time: "2026:12:19 08:34:05".into(),
+            date_time_original: "2026:12:19 08:34:05".into(),
+            offset_time_original: "+07:00".into(),
+            artist: "Test User".into(),
+            copyright: "Test".into(),
+            exposure_time: "1/250".into(),
+            f_number: "f/3.5".into(),
+            iso: Some(800),
+            exposure_program: Some(3),
+            exposure_bias: "-0.3 EV".into(),
+            metering_mode: Some(5),
+            flash: Some(0),
+            focal_length: "16 mm".into(),
+            focal_length_35mm: Some(24),
+            lens_model: "E PZ 16-50mm F3.5-5.6 OSS".into(),
+            white_balance_mode: Some(0),
+            xmp_rating: Some(0),
+            xmp_raw: None,
+            raw_width: 6048,
+            raw_height: 4024,
+            crop_origin: (12, 12),
+            crop_size: (6000, 4000),
+            bits_per_sample: 14,
+            compression: 32767,
+            strip_offset: 659456,
+            strip_byte_count: 24_337_152,
+            tone_curve: [8000, 10400, 12900, 14100],
+            black_level: [512, 512, 512, 512],
+            white_level: 16383,
+            wb_rggb_levels: [2956, 1024, 1024, 1972],
+            cfa_pattern: [0, 1, 1, 2],
+            preview_jpeg_offset: 0,
+            preview_jpeg_len: 0,
+            thumb_jpeg_offset: 0,
+            thumb_jpeg_len: 0,
+            maker_note: sony_card::arw::SonyMakerNote { tags: maker_tags },
+            raw_profile: sony_card::SonyRawProfileData {
+                color_matrix: Some([1280, -211, -12, 64, 1151, -159, 31, -259, 1284]),
+                wb_presets: vec![
+                    sony_card::WbPreset { name: "Daylight", rggb: [2624, 1024, 1024, 1884] },
+                    sony_card::WbPreset { name: "Cloudy", rggb: [2828, 1024, 1024, 1724] },
+                    sony_card::WbPreset { name: "Shade", rggb: [3112, 1024, 1024, 1548] },
+                    sony_card::WbPreset { name: "Tungsten", rggb: [1632, 1024, 1024, 3456] },
+                    sony_card::WbPreset { name: "Fluorescent", rggb: [2372, 1024, 1024, 2128] },
+                    sony_card::WbPreset { name: "Flash", rggb: [3092, 1024, 1024, 1644] },
+                ],
+                tone_lut: Some(sony_card::SonyToneCurveLut {
+                    input: (1..=16).map(|i| i * 2048).collect(),
+                    output: (1..=16).map(|i| i * 16_000).collect(),
+                }),
+                lens_profile: sony_card::SonyLensProfile {
+                    vignetting_knots: vec![0, 64, 256, 640, 1280, 2112, 3456, 5504, 8192, 11392, 15168],
+                    ca_red_knots: vec![128, 0, 0, 0, 128, 256, 512, 896, 1152, 1536, 1920],
+                    ca_blue_knots: vec![1280, 1408, 1408, 1408, 1280, 896, 512, 256, 0, -384, -1024],
+                    distortion_knots: vec![79, -7, -129, -273, -453, -654, -891, -1136, -1402, -1660, -1933],
+                },
+                creative_style: Some("Standard".into()),
+                dro_mode: Some(3),
+            },
+        }
+    }
+
+    fn synthetic_app_state() -> AppState {
+        use sony_card::avchd::{AvchdDatabase, IndexBdm, IndexExtension};
+        use sony_card::avf_inp::{
+            AvfInpDatabase, AvfInpHeader, FaceDetectionEntry, InpRecord, InpRecordBody,
+            MediaEntryRecord, RootDirEntry, ShadowDbRegion,
+        };
+        use sony_card::avf_int::IntThumbnails;
+        use sony_card::avf_prv::{
+            PrvCategorySummary, PrvHeader, PrvIndex, PrvItemKind, PrvLookupEntry, PrvPrimaryEntry,
+        };
+        use sony_card::m4root::{M4RootDatabase, MediaProfile};
+        use sony_card::{
+            CardFileEntry, HexSlice, IntegrityReport, MediaAsset, MediaKind, OnDiskStatus,
+            SonyCard, SonyTimestamp, StorageBucket, Uuid16,
+        };
+        use std::collections::BTreeMap;
+
+        let ts_raw = 1_700_000_000u32;
+        let ts = SonyTimestamp {
+            year: 2026,
+            month: 12,
+            day: 19,
+            hour: 8,
+            minute: 34,
+            second: 5,
+            tz_offset_min: Some(420),
+        };
+        let uuid = Uuid16([
+            0x04, 0xc6, 0x5d, 0x1e, 0x76, 0x3e, 0x43, 0x64,
+            0x80, 0x21, 0x38, 0xd6, 0x0b, 0x35, 0xbb, 0x52,
+        ]);
+
+        let mut assets = Vec::new();
+        let mut inp_records = BTreeMap::new();
+        let mut prv_primary = Vec::new();
+        let mut prv_lookup = Vec::new();
+
+        // 47 synthetic stills (ISA07532..ISA07578), 12 with face boxes (including ISA07533 with 2 faces).
+        for i in 0..47usize {
+            let num = 7532 + i;
+            let stem = format!("ISA{num:05}");
+            let id = stem.clone();
+            let has_face = i == 1 || (10..21).contains(&i);
+            let faces = if i == 1 {
+                vec![
+                    FaceDetectionEntry {
+                        pts: 0,
+                        x: 1500,
+                        y: 1200,
+                        width: 450,
+                        height: 450,
+                        score_or_id: 1,
+                        raw_bytes: vec![0; 16],
+                    },
+                    FaceDetectionEntry {
+                        pts: 0,
+                        x: 2400,
+                        y: 1180,
+                        width: 420,
+                        height: 420,
+                        score_or_id: 2,
+                        raw_bytes: vec![0; 16],
+                    },
+                ]
+            } else if has_face {
+                vec![FaceDetectionEntry {
+                    pts: 0,
+                    x: 1800,
+                    y: 1000,
+                    width: 400,
+                    height: 400,
+                    score_or_id: 1,
+                    raw_bytes: vec![0; 16],
+                }]
+            } else {
+                Vec::new()
+            };
+            let jpeg_id = 2000 + i as u32 * 2;
+            let raw_id = jpeg_id + 1;
+            assets.push(MediaAsset {
+                id: id.clone(),
+                display_index: Some((i + 1) as u32),
+                stem: stem.clone(),
+                kind: MediaKind::RawArw,
+                timestamp: ts,
+                duration_ms: 0,
+                inp_jpeg_id: Some(jpeg_id),
+                inp_raw_id: Some(raw_id),
+                inp_video_id: None,
+                prv_index: Some(i),
+                jpeg_status: Some(OnDiskStatus::Missing),
+                raw_status: Some(OnDiskStatus::Present),
+                video_status: None,
+                jpeg_db_path: Some(format!("100MSDCF/{stem}.JPG")),
+                jpeg_db_size: Some(15_000_000),
+                raw_path: Some(PathBuf::from(format!("SYNTH:/DCIM/100MSDCF/{stem}.ARW"))),
+                raw_db_size: Some(24_000_000),
+                raw_disk_size: Some(24_000_000),
+                video_path: None,
+                video_thumb_path: None,
+                video_xml_path: None,
+                video_db_size: None,
+                video_disk_size: None,
+                umid: None,
+                metadata_record_id: has_face.then_some(5000 + i as u32),
+                face_timescale: 1,
+                faces,
+                arw_meta: Some(synthetic_arw_meta(if i == 1 { 8 } else { 1 })),
+                mp4_meta: None,
+            });
+            inp_records.insert(
+                jpeg_id,
+                InpRecord {
+                    id: jpeg_id,
+                    rec_type: 0x0011,
+                    parent_id: 2,
+                    subtype: 0,
+                    created_raw: Some(ts_raw),
+                    modified_raw: Some(ts_raw),
+                    alloc_bytes: 128,
+                    block_count: 1,
+                    raw_length: 96,
+                    body: InpRecordBody::Media(MediaEntryRecord {
+                        file_size: 15_000_000,
+                        duration_ms: 0,
+                        profile_index: 1,
+                        flags_or_seq: [0; 8],
+                        capture_local_raw: ts_raw,
+                        modify_local_raw: ts_raw,
+                        root_dir_id: 1,
+                        relative_path: format!("100MSDCF/{stem}.JPG"),
+                        timezone_offset_min: Some(420),
+                        linked_raw_id: Some(raw_id),
+                        linked_jpeg_id: None,
+                        metadata_record_id: has_face.then_some(5000 + i as u32),
+                        video_created_utc_raw: None,
+                        umid: None,
+                    }),
+                    raw_tlvs: Vec::new(),
+                },
+            );
+            prv_primary.push(PrvPrimaryEntry {
+                index: i,
+                media_key: i as u32 + 1,
+                kind_flags: 0x0100,
+                kind: PrvItemKind::Still,
+                capture_local: ts,
+                capture_local_raw: ts_raw,
+                inp_record_id: jpeg_id,
+                display_index: (i + 1) as u32,
+                flags: 0,
+                timezone_offset_min: 420,
+            });
+            prv_lookup.push(PrvLookupEntry {
+                index: i,
+                key: i as u32 + 1,
+                flags_or_parent: 0,
+                inp_record_id: jpeg_id,
+            });
+        }
+
+        // 1 synthetic video (C0001) with 16 face timeline samples.
+        let video_faces: Vec<FaceDetectionEntry> = (0..16u32)
+            .map(|f| FaceDetectionEntry {
+                pts: f * 1000,
+                x: 600,
+                y: 300,
+                width: 240,
+                height: 240,
+                score_or_id: 1,
+                raw_bytes: vec![0; 16],
+            })
+            .collect();
+        assets.push(MediaAsset {
+            id: "C0001".into(),
+            display_index: Some(48),
+            stem: "C0001".into(),
+            kind: MediaKind::VideoMp4,
+            timestamp: ts,
+            duration_ms: 12_500,
+            inp_jpeg_id: None,
+            inp_raw_id: None,
+            inp_video_id: Some(3000),
+            prv_index: Some(47),
+            jpeg_status: None,
+            raw_status: None,
+            video_status: Some(OnDiskStatus::Present),
+            jpeg_db_path: None,
+            jpeg_db_size: None,
+            raw_path: None,
+            raw_db_size: None,
+            raw_disk_size: None,
+            video_path: Some(PathBuf::from("SYNTH:/PRIVATE/M4ROOT/CLIP/C0001.MP4")),
+            video_thumb_path: None,
+            video_xml_path: None,
+            video_db_size: Some(42_000_000),
+            video_disk_size: Some(42_000_000),
+            umid: Some("060A2B3401010105".into()),
+            metadata_record_id: Some(5999),
+            face_timescale: 1000,
+            faces: video_faces,
+            arw_meta: None,
+            mp4_meta: None,
+        });
+
+        let files: Vec<CardFileEntry> = (0..30usize)
+            .map(|i| CardFileEntry {
+                relative_path: if i == 0 {
+                    "AVF_INFO\\AVIN0001.INP".into()
+                } else {
+                    format!("DCIM\\100MSDCF\\ISA{:05}.ARW", 7532 + i)
+                },
+                full_path: PathBuf::from(format!("SYNTH:/file_{i}")),
+                category: "DCIM RAW (.ARW)".into(),
+                extension: "ARW".into(),
+                size: 24_000_000,
+            })
+            .collect();
+
+        let card = SonyCard {
+            root: PathBuf::from("SYNTH:/"),
+            avf_inp: Some(AvfInpDatabase {
+                header: AvfInpHeader {
+                    header_block_size: 4096,
+                    header_data_len: 1024,
+                    version_major: 2,
+                    version_minor: 0,
+                    created_utc_raw: Some(ts_raw),
+                    modified_utc_raw: Some(ts_raw),
+                    uuid: Some(uuid),
+                    timezone_offset_min: Some(420),
+                    profile_table_record_id: None,
+                    root_dirs: vec![
+                        RootDirEntry { dir_id: 1, name: "DCIM".into() },
+                        RootDirEntry { dir_id: 2, name: "AVCHD".into() },
+                        RootDirEntry { dir_id: 3, name: "M4ROOT".into() },
+                    ],
+                    slot_pool: None,
+                    thumbnail_file: None,
+                    tlvs: Vec::new(),
+                },
+                records: inp_records,
+                total_file_bytes: 33_554_432,
+                bnp_matches: Some(true),
+                bnp_size: Some(33_554_432),
+                shadow_regions: vec![
+                    ShadowDbRegion {
+                        offset: 0x001a_0000,
+                        version_major: 2,
+                        version_minor: 0,
+                        created_utc: Some(ts),
+                        modified_utc: Some(ts),
+                        uuid: Some(uuid),
+                        used_slots: Some(48),
+                    },
+                    ShadowDbRegion {
+                        offset: 0x0034_0000,
+                        version_major: 2,
+                        version_minor: 0,
+                        created_utc: Some(ts),
+                        modified_utc: Some(ts),
+                        uuid: Some(uuid),
+                        used_slots: Some(40),
+                    },
+                ],
+            }),
+            avf_prv: Some(PrvIndex {
+                header: PrvHeader {
+                    total_display_items: 48,
+                    db_uuid: uuid,
+                    last_update_utc: ts,
+                    still_summary: PrvCategorySummary {
+                        timezone_offset_min: 420,
+                        timestamp: ts,
+                        count: 47,
+                        folder_inp_id: None,
+                    },
+                    video_summary: PrvCategorySummary {
+                        timezone_offset_min: 420,
+                        timestamp: ts,
+                        count: 1,
+                        folder_inp_id: None,
+                    },
+                    overall_timestamp: ts,
+                    overall_still_count: 47,
+                    overall_video_count: 1,
+                    next_display_index: 49,
+                },
+                primary_entries: prv_primary,
+                lookup_entries: prv_lookup,
+                total_file_bytes: 65536,
+            }),
+            avf_int: Some(IntThumbnails {
+                total_file_bytes: 2_457_600,
+                thumb_width: 160,
+                thumb_height: 120,
+                slot_bytes: 12288,
+                total_slots: 200,
+                allocated_count: 0,
+                thumbnails: Vec::new(),
+                slack_regions: Vec::new(),
+            }),
+            m4root: Some(M4RootDatabase {
+                media_profile: Some(MediaProfile {
+                    created_at: "2026-12-19T08:34:05+07:00".into(),
+                    version: "2.00".into(),
+                    system_id: "SONY".into(),
+                    system_kind: "ILCE".into(),
+                    master_version: "1.0".into(),
+                    media_id: "0001".into(),
+                    media_kind: "SD".into(),
+                    media_name: "CARD".into(),
+                    materials: Vec::new(),
+                    raw_xml: "<MediaProfile/>".into(),
+                }),
+                status_bin: Some(vec![0u8; 64]),
+                sidecars: Vec::new(),
+                thumbnail_files: Vec::new(),
+                clip_files: vec![PathBuf::from("SYNTH:/PRIVATE/M4ROOT/CLIP/C0001.MP4")],
+            }),
+            avchd: Some(AvchdDatabase {
+                index_bdm: Some(IndexBdm {
+                    magic: "INDX0200".into(),
+                    indexes_start: 0x40,
+                    ext_data_start: 0x100,
+                    app_info_bytes: Vec::new(),
+                    indexes_bytes: Vec::new(),
+                    extensions: vec![IndexExtension {
+                        id1: 0x1000,
+                        id2: 0x1000,
+                        offset: 0x100,
+                        length: 0x80,
+                        magic: "IDEX".into(),
+                        maker_id: Some(0x103),
+                        maker_model_code: Some(0x0001),
+                        timestamp: Some(ts),
+                        device_tag: Some("DSLR-00002G_MC1".into()),
+                    }],
+                    total_file_bytes: 512,
+                }),
+                movie_obj_bdm: None,
+                clipinf_files: Vec::new(),
+                playlist_files: Vec::new(),
+                stream_files: Vec::new(),
+            }),
+            assets,
+            files,
+            storage_buckets: vec![
+                StorageBucket { label: "DCIM RAW (.ARW)".into(), file_count: 47, bytes: 1_128_000_000 },
+                StorageBucket { label: "M4ROOT (XAVC S)".into(), file_count: 1, bytes: 42_000_000 },
+            ],
+            total_bytes: 1_170_000_000,
+            integrity: IntegrityReport {
+                total_assets: 48,
+                still_count: 47,
+                video_count: 1,
+                deleted_jpg_count: 47,
+                present_arw_count: 47,
+                missing_arw_count: 0,
+                present_mp4_count: 1,
+                missing_mp4_count: 0,
+                orphan_disk_files: Vec::new(),
+                inp_bnp_parity: Some(true),
+                uuid_inp_prv_match: Some(true),
+                umid_all_match: Some(true),
+                face_tagged_assets: 13,
+                total_face_boxes: 29,
+                shadow_db_count: 1,
+            },
+        };
+
+        let mut s = AppState::new(None);
+        s.card_path = Some(PathBuf::from("SYNTH:/"));
+        s.card = Some(card);
+        s.selected_asset_idx = Some(0);
+        s.nav = NavSection::Overview;
+        s.hex_file_label = "AVF_INFO\\AVIN0001.INP".into();
+        s.hex_slice = Some(HexSlice {
+            path: "AVF_INFO\\AVIN0001.INP".into(),
+            offset: 0,
+            total_size: 2048,
+            bytes: (0..512).map(|i| (i & 0xff) as u8).collect(),
+        });
+
+        // Seed synthetic thumbnails, previews, metadata, and RGB histogram for inspector & lightbox tests.
+        let rgba_4x4 = vec![128u8; 4 * 4 * 4];
+        let hist = sony_card::arw::RgbHistogram::from_rgba(&rgba_4x4);
+        let px = rune::Pixels::from_rgba(4, 4, rgba_4x4);
+        for stem in ["ISA07532", "ISA07533"] {
+            let orient = if stem == "ISA07533" { 8 } else { 1 };
+            s.thumbs.insert(stem.into(), px.clone());
+            s.arw_metas.insert(stem.into(), synthetic_arw_meta(orient));
+            s.histograms.insert(stem.into(), hist.clone());
+            let (pw, ph) = if orient == 8 { (1080, 1616) } else { (1616, 1080) };
+            s.previews.insert(format!("{stem}:preview"), (px.clone(), pw, ph));
+            s.previews.insert(
+                format!("{stem}:raw:c1:l1:wbAsShot"),
+                (px.clone(), pw, ph),
+            );
+        }
+        s
+    }
+
     #[test]
     fn headless_runtime_renders_overview_and_switches_to_hex() {
-        let state = AppState::new(sample_card_path());
+        let state = synthetic_app_state();
         let mut rt = Runtime::new(state, views::root_view, (1280.0, 820.0), Env::new(true, 1.0));
         let _ = rt.frame(0.016);
         let a11y = format!("{}", rt.accessibility_json());
         assert!(a11y.contains("Card Overview"), "missing Card Overview in tree");
         assert!(a11y.contains("Hex Inspector"), "missing Hex Inspector in tree");
 
-        let mut s2 = AppState::new(sample_card_path());
+        let mut s2 = synthetic_app_state();
         s2.nav = NavSection::HexViewer;
         let mut rt2 = Runtime::new(s2, views::root_view, (1280.0, 820.0), Env::new(true, 1.0));
         let _ = rt2.frame(0.016);
@@ -176,21 +666,18 @@ mod tests {
     }
 
     #[test]
-    fn gallery_filters_and_sorting_work_on_real_card() {
-        let mut s = AppState::new(sample_card_path());
-        if s.card.is_none() {
-            return;
-        }
-        assert_eq!(s.filtered_asset_indices().len(), 170);
+    fn gallery_filters_and_sorting_work() {
+        let mut s = synthetic_app_state();
+        assert_eq!(s.filtered_asset_indices().len(), 48);
 
         s.media_filter = MediaFilter::Video;
         assert_eq!(s.filtered_asset_indices().len(), 1);
 
         s.media_filter = MediaFilter::HasFaces;
-        assert_eq!(s.filtered_asset_indices().len(), 33);
+        assert_eq!(s.filtered_asset_indices().len(), 13);
 
         s.media_filter = MediaFilter::DeletedJpg;
-        assert_eq!(s.filtered_asset_indices().len(), 169);
+        assert_eq!(s.filtered_asset_indices().len(), 47);
 
         s.media_filter = MediaFilter::All;
         s.search = rune::TextEdit::new("ISA07533");
@@ -203,9 +690,8 @@ mod tests {
 
     #[test]
     fn headless_gallery_renders_thumbs_and_inspector() {
-        let mut s = AppState::new(sample_card_path());
+        let mut s = synthetic_app_state();
         s.nav = NavSection::Gallery;
-        s.preload_thumbs_sync(4);
         let mut rt = Runtime::new(s, views::root_view, (1400.0, 860.0), Env::new(true, 1.0));
         let _ = rt.frame(0.016);
         let a11y = format!("{}", rt.accessibility_json());
@@ -232,25 +718,18 @@ mod tests {
 
     #[test]
     fn headless_lightbox_and_video_views_render() {
-        let mut s = AppState::new(sample_card_path());
-        if s.card.is_none() {
-            return;
-        }
+        let mut s = synthetic_app_state();
         assert!(s.select_by_stem("ISA07533"));
         s.nav = NavSection::Viewer;
-        s.preload_selected_preview_sync();
         let mut rt = Runtime::new(s, views::root_view, (1400.0, 860.0), Env::new(true, 1.0));
         let _ = rt.frame(0.016);
         let a11y = format!("{}", rt.accessibility_json());
         assert!(a11y.contains("ISA07533"), "missing ISA07533 in lightbox");
         assert!(a11y.contains("Faces"), "missing Faces toggle");
 
-        let mut sv = AppState::new(sample_card_path());
+        let mut sv = synthetic_app_state();
         assert!(sv.select_by_stem("C0001"));
         sv.nav = NavSection::Viewer;
-        if let Some(asset) = sv.selected_asset().cloned() {
-            sv.ensure_video_player(&asset);
-        }
         let mut rtv = Runtime::new(sv, views::root_view, (1400.0, 860.0), Env::new(true, 1.0));
         let _ = rtv.frame(0.016);
         let a11yv = format!("{}", rtv.accessibility_json());
@@ -259,7 +738,7 @@ mod tests {
     }
 
     #[test]
-    fn every_nav_section_renders_cleanly_on_real_card() {
+    fn every_nav_section_renders_cleanly() {
         let sections = [
             (NavSection::Home, "Open Sony Card Folder"),
             (NavSection::Overview, "Database Integrity Audit"),
@@ -273,14 +752,8 @@ mod tests {
             (NavSection::HexViewer, "Offset"),
         ];
         for (nav, expected) in sections {
-            let mut s = AppState::new(sample_card_path());
-            if s.card.is_none() {
-                return;
-            }
+            let mut s = synthetic_app_state();
             s.nav = nav;
-            if nav == NavSection::Gallery {
-                s.preload_thumbs_sync(2);
-            }
             let mut rt = Runtime::new(s, views::root_view, (1400.0, 860.0), Env::new(true, 1.0));
             let _ = rt.frame(0.016);
             let a11y = format!("{}", rt.accessibility_json());
@@ -293,24 +766,27 @@ mod tests {
 
     #[test]
     fn theme_toggle_and_hex_paging_work() {
-        let mut s = AppState::new(sample_card_path());
+        let tmp = std::env::temp_dir().join(format!(
+            "sony_db_viewer_hex_test_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, vec![0xABu8; 2048]).expect("write temp hex file");
+        let mut s = synthetic_app_state();
         assert!(s.dark);
         s.dark = false;
         assert!(!s.dark);
-        if s.card.is_some() {
-            s.step_hex_offset(512);
-            assert_eq!(s.hex_offset, 512);
-            s.step_hex_offset(-512);
-            assert_eq!(s.hex_offset, 0);
-        }
+        s.hex_file_path = Some(tmp.clone());
+        s.hex_file_label = "test.bin".into();
+        s.hex_offset = 0;
+        s.step_hex_offset(512);
+        assert_eq!(s.hex_offset, 512);
+        s.step_hex_offset(-512);
+        assert_eq!(s.hex_offset, 0);
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]
     fn gallery_and_other_panes_scroll_with_mouse_wheel() {
-        let path = sample_card_path();
-        if path.is_none() {
-            return;
-        }
         let assert_scrolls = |rt: &mut Runtime<AppState>, key: &str, min_max: f64, dy: f32| {
             rt.frame(0.0);
             rt.frame(1.0 / 60.0);
@@ -337,21 +813,20 @@ mod tests {
             );
         };
 
-        let mut s_gallery = AppState::new(path.clone());
+        let mut s_gallery = synthetic_app_state();
         s_gallery.nav = NavSection::Gallery;
-        s_gallery.preload_thumbs_sync(4);
         let mut rt_gallery =
             Runtime::new(s_gallery, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
         assert_scrolls(&mut rt_gallery, "gallery-scroll", 500.0, -240.0);
         assert_scrolls(&mut rt_gallery, "inspector-scroll", 0.0, -120.0);
 
-        let mut s_overview = AppState::new(path.clone());
+        let mut s_overview = synthetic_app_state();
         s_overview.nav = NavSection::Overview;
         let mut rt_overview =
             Runtime::new(s_overview, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
         assert_scrolls(&mut rt_overview, "overview-scroll", 0.0, -120.0);
 
-        let mut s_inp = AppState::new(path);
+        let mut s_inp = synthetic_app_state();
         s_inp.nav = NavSection::DbInp;
         let mut rt_inp = Runtime::new(s_inp, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
         assert_scrolls(&mut rt_inp, "db-inp-scroll", 0.0, -120.0);
@@ -410,11 +885,7 @@ mod tests {
 
     #[test]
     fn close_card_clears_state_and_returns_to_main_menu() {
-        let path = sample_card_path();
-        if path.is_none() {
-            return;
-        }
-        let mut s = AppState::new(path);
+        let mut s = synthetic_app_state();
         assert!(s.card.is_some());
         assert_ne!(s.nav, NavSection::Home);
 
@@ -450,14 +921,9 @@ mod tests {
 
     #[test]
     fn lightbox_pinch_ctrl_wheel_and_two_finger_pan_work() {
-        let path = sample_card_path();
-        if path.is_none() {
-            return;
-        }
-        let mut s = AppState::new(path);
+        let mut s = synthetic_app_state();
         assert!(s.select_by_stem("ISA07533"));
         s.nav = NavSection::Viewer;
-        s.preload_selected_preview_sync();
         let mut rt = Runtime::new(s, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
@@ -515,15 +981,10 @@ mod tests {
 
     #[test]
     fn lightbox_swipe_navigates_at_fit_and_ignores_momentum() {
-        let path = sample_card_path();
-        if path.is_none() {
-            return;
-        }
-        let mut s = AppState::new(path);
+        let mut s = synthetic_app_state();
         assert!(s.select_by_stem("ISA07533"));
         let start_idx = s.selected_asset_idx.unwrap();
         s.nav = NavSection::Viewer;
-        s.preload_selected_preview_sync();
         let mut rt = Runtime::new(s, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
@@ -592,14 +1053,9 @@ mod tests {
 
     #[test]
     fn lightbox_touch_pinch_zooms_image() {
-        let path = sample_card_path();
-        if path.is_none() {
-            return;
-        }
-        let mut s = AppState::new(path);
+        let mut s = synthetic_app_state();
         assert!(s.select_by_stem("ISA07533"));
         s.nav = NavSection::Viewer;
-        s.preload_selected_preview_sync();
         let mut rt = Runtime::new(s, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
@@ -629,11 +1085,7 @@ mod tests {
 
     #[test]
     fn gallery_pinch_adjusts_column_density_within_bounds() {
-        let path = sample_card_path();
-        if path.is_none() {
-            return;
-        }
-        let mut s = AppState::new(path);
+        let mut s = synthetic_app_state();
         s.nav = NavSection::Gallery;
         assert_eq!(s.gallery_cols, 4);
         let mut rt = Runtime::new(s, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
@@ -700,11 +1152,7 @@ mod tests {
 
     #[test]
     fn touch_edge_swipes_reveal_closed_sidebar_and_inspector() {
-        let path = sample_card_path();
-        if path.is_none() {
-            return;
-        }
-        let mut s = AppState::new(path);
+        let mut s = synthetic_app_state();
         s.nav = NavSection::Gallery;
         s.sidebar.set_open(false);
         s.inspector.set_open(false);
@@ -734,14 +1182,9 @@ mod tests {
 
     #[test]
     fn lightbox_drag_pan_tracks_pointer_one_to_one_across_multiple_moves() {
-        let path = sample_card_path();
-        if path.is_none() {
-            return;
-        }
-        let mut s = AppState::new(path);
+        let mut s = synthetic_app_state();
         assert!(s.select_by_stem("ISA07533"));
         s.nav = NavSection::Viewer;
-        s.preload_selected_preview_sync();
         s.lightbox_zoom_by(2.5, None);
         let mut rt = Runtime::new(s, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
         rt.frame(0.0);
@@ -815,11 +1258,7 @@ mod tests {
 
     #[test]
     fn raw_profile_toggles_render_and_update_preview_cache_key() {
-        let path = sample_card_path();
-        if path.is_none() {
-            return;
-        }
-        let mut s = AppState::new(path);
+        let mut s = synthetic_app_state();
         assert!(s.select_by_stem("ISA07532"));
         s.nav = NavSection::Viewer;
         s.decode_mode = DecodeMode::Arw2Raw14Bit;
@@ -839,7 +1278,6 @@ mod tests {
         assert_ne!(k_default, k_tungsten);
 
         s.raw_opts = sony_card::RawDevelopOptions::default();
-        s.preload_selected_preview_sync();
         let mut rt = Runtime::new(s, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
@@ -851,5 +1289,20 @@ mod tests {
             a11y.contains("Sony SR2 & Lens Profile"),
             "missing Sony SR2 & Lens Profile inspector section"
         );
+    }
+
+    #[test]
+    fn real_card_smoke_test_if_mounted() {
+        let Some(path) = real_card_path() else {
+            return;
+        };
+        let mut s = AppState::new(Some(path));
+        assert!(s.card.is_some());
+        s.nav = NavSection::Gallery;
+        let mut rt = Runtime::new(s, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let a11y = format!("{}", rt.accessibility_json());
+        assert!(a11y.contains("Media Gallery"));
     }
 }
