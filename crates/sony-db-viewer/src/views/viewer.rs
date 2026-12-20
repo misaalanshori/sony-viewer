@@ -3,7 +3,7 @@ use rune::{
     WheelEvent, col, el, row, text,
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
-use sony_card::{MediaKind, format_duration_ms};
+use sony_card::{MediaKind, RawDevelopOptions, WbPresetChoice, format_duration_ms};
 
 use crate::state::{AppState, DecodeMode, NavSection, transform_face_box};
 use crate::theme;
@@ -349,6 +349,117 @@ fn view_photo_lightbox(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> 
         })
         .child(stage_content);
 
+    let raw_profile_bar = if s.decode_mode == DecodeMode::Arw2Raw14Bit {
+        let info_txt = s
+            .arw_metas
+            .get(&asset.id)
+            .map(|m| {
+                let p = &m.raw_profile;
+                let mut parts = Vec::new();
+                if p.color_matrix.is_some() {
+                    parts.push("0x7800 Matrix".to_string());
+                }
+                if let Some(lut) = &p.tone_lut {
+                    parts.push(format!("{}-pt DRO LUT", lut.input.len()));
+                }
+                if !p.lens_profile.is_empty() {
+                    parts.push("0x7032/35/37 Lens".to_string());
+                }
+                if parts.is_empty() {
+                    "No SR2 profile tags".into()
+                } else {
+                    parts.join(" · ")
+                }
+            })
+            .unwrap_or_else(|| "Loading SR2 tags…".into());
+        Some(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(6.0)
+                .gap(6.0)
+                .items_center()
+                .fill(theme::subtle_surface(s.dark))
+                .border(1.0, theme::card_border(s.dark))
+                .radius(6.0)
+                .child(
+                    text("ARW Profile:")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_weak),
+                )
+                .child(
+                    Button::new(if s.raw_opts.apply_sony_color_profile {
+                        "Color: Sony"
+                    } else {
+                        "Color: Raw"
+                    })
+                    .control_size(ControlSize::Small)
+                    .variant(if s.raw_opts.apply_sony_color_profile {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .on_press(|st: &mut AppState| {
+                        st.raw_opts.apply_sony_color_profile =
+                            !st.raw_opts.apply_sony_color_profile;
+                    })
+                    .build(k)
+                    .key("btn-raw-color"),
+                )
+                .child(
+                    Button::new(if s.raw_opts.apply_lens_profile {
+                        "Lens: ON"
+                    } else {
+                        "Lens: OFF"
+                    })
+                    .control_size(ControlSize::Small)
+                    .variant(if s.raw_opts.apply_lens_profile {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .on_press(|st: &mut AppState| {
+                        st.raw_opts.apply_lens_profile = !st.raw_opts.apply_lens_profile;
+                    })
+                    .build(k)
+                    .key("btn-raw-lens"),
+                )
+                .child(
+                    Button::new(format!("WB: {}", s.raw_opts.wb_preset.label()))
+                        .control_size(ControlSize::Small)
+                        .variant(if s.raw_opts.wb_preset != WbPresetChoice::AsShot {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .on_press(|st: &mut AppState| {
+                            st.raw_opts.wb_preset = st.raw_opts.wb_preset.next();
+                        })
+                        .build(k)
+                        .key("btn-raw-wb"),
+                )
+                .child(
+                    Button::new("Reset")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState| {
+                            st.raw_opts = RawDevelopOptions::default();
+                        })
+                        .build(k)
+                        .key("btn-raw-reset"),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    text(info_txt)
+                        .font(k.ty.small)
+                        .color(k.c.text_weak)
+                        .truncate(),
+                ),
+        )
+    } else {
+        None
+    };
+
     let footer_hint = row()
         .w_full()
         .items_center()
@@ -357,28 +468,34 @@ fn view_photo_lightbox(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> 
             text(match s.decode_mode {
                 DecodeMode::EmbeddedPreview => "Source: IFD0 Embedded JPEG Preview (1616×1080)",
                 DecodeMode::Arw2Raw14Bit => {
-                    "Source: Pure-Rust 14-bit ARW2 RAW Decompressor + Half-Size RGGB Demosaic"
+                    "Source: 14-bit ARW2 RAW + SR2 Color/DRO & Lens Profiles"
                 }
             })
             .font(k.ty.small)
             .color(k.c.text_weak),
         )
         .child(
-            text("Pinch / Ctrl+wheel zoom · Double-tap fit · Swipe or ←/→ navigate · R RAW · F faces")
-                .font(k.ty.small)
-                .color(k.c.text_weak),
+            text(if s.decode_mode == DecodeMode::Arw2Raw14Bit {
+                "Pinch/Ctrl+wheel zoom · Swipe/←→ nav · R RAW · C color · L lens · W WB · F faces"
+            } else {
+                "Pinch / Ctrl+wheel zoom · Double-tap fit · Swipe or ←/→ navigate · R RAW · F faces"
+            })
+            .font(k.ty.small)
+            .color(k.c.text_weak),
         );
 
-    col()
+    let mut root = col()
         .w_full()
         .h_full()
         .min_h(0.0)
         .px(14.0)
         .py(12.0)
         .gap(8.0)
-        .child(toolbar)
-        .child(stage_inner)
-        .child(footer_hint)
+        .child(toolbar);
+    if let Some(bar) = raw_profile_bar {
+        root = root.child(bar);
+    }
+    root.child(stage_inner).child(footer_hint)
 }
 
 fn view_video_player(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> El {

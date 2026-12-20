@@ -37,6 +37,10 @@ fn init() -> AppState {
             s.select_by_stem(stem);
         } else if a == "--raw" {
             s.decode_mode = DecodeMode::Arw2Raw14Bit;
+        } else if a == "--no-color-profile" {
+            s.raw_opts.apply_sony_color_profile = false;
+        } else if a == "--no-lens-profile" {
+            s.raw_opts.apply_lens_profile = false;
         }
     }
     if is_snap {
@@ -100,6 +104,18 @@ fn on_key(s: &mut AppState, event: &KeyEvent, _tx: &mut Tx) -> bool {
                 DecodeMode::EmbeddedPreview => DecodeMode::Arw2Raw14Bit,
                 DecodeMode::Arw2Raw14Bit => DecodeMode::EmbeddedPreview,
             };
+            s.ensure_selected_preview();
+        }
+        Key::Text(t) if t.eq_ignore_ascii_case("c") && s.decode_mode == DecodeMode::Arw2Raw14Bit => {
+            s.raw_opts.apply_sony_color_profile = !s.raw_opts.apply_sony_color_profile;
+            s.ensure_selected_preview();
+        }
+        Key::Text(t) if t.eq_ignore_ascii_case("l") && s.decode_mode == DecodeMode::Arw2Raw14Bit => {
+            s.raw_opts.apply_lens_profile = !s.raw_opts.apply_lens_profile;
+            s.ensure_selected_preview();
+        }
+        Key::Text(t) if t.eq_ignore_ascii_case("w") && s.decode_mode == DecodeMode::Arw2Raw14Bit => {
+            s.raw_opts.wb_preset = s.raw_opts.wb_preset.next();
             s.ensure_selected_preview();
         }
         Key::Text(t) if t.eq_ignore_ascii_case("f") => s.show_faces = !s.show_faces,
@@ -794,6 +810,46 @@ mod tests {
         assert_eq!(
             rt.state.selected_asset_idx, idx_before,
             "small 20pt multi-step touch drag must not falsely trigger swipe navigation"
+        );
+    }
+
+    #[test]
+    fn raw_profile_toggles_render_and_update_preview_cache_key() {
+        let path = sample_card_path();
+        if path.is_none() {
+            return;
+        }
+        let mut s = AppState::new(path);
+        assert!(s.select_by_stem("ISA07532"));
+        s.nav = NavSection::Viewer;
+        s.decode_mode = DecodeMode::Arw2Raw14Bit;
+
+        let k_default = s.preview_cache_key("ISA07532");
+        s.raw_opts.apply_sony_color_profile = false;
+        let k_no_color = s.preview_cache_key("ISA07532");
+        s.raw_opts.apply_sony_color_profile = true;
+        s.raw_opts.apply_lens_profile = false;
+        let k_no_lens = s.preview_cache_key("ISA07532");
+        s.raw_opts.apply_lens_profile = true;
+        s.raw_opts.wb_preset = sony_card::WbPresetChoice::Tungsten;
+        let k_tungsten = s.preview_cache_key("ISA07532");
+
+        assert_ne!(k_default, k_no_color);
+        assert_ne!(k_default, k_no_lens);
+        assert_ne!(k_default, k_tungsten);
+
+        s.raw_opts = sony_card::RawDevelopOptions::default();
+        s.preload_selected_preview_sync();
+        let mut rt = Runtime::new(s, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let a11y = format!("{}", rt.accessibility_json());
+        assert!(a11y.contains("Color: Sony"), "missing Color: Sony toggle");
+        assert!(a11y.contains("Lens: ON"), "missing Lens: ON toggle");
+        assert!(a11y.contains("WB: As-Shot"), "missing WB: As-Shot toggle");
+        assert!(
+            a11y.contains("Sony SR2 & Lens Profile"),
+            "missing Sony SR2 & Lens Profile inspector section"
         );
     }
 }

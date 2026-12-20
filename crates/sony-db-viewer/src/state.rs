@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use rune::{MediaSource, Pixels, Player, PlayerState, TextEdit, ThumbnailPrecision, Thumbnails, Waker};
 use rune_kit::shell::PaneState;
 use sony_card::arw::{ArwMetadata, RgbHistogram, decode_jpeg_rgba};
-use sony_card::arw2_raw::decode_arw2_to_rgba;
+use sony_card::arw2_raw::{RawDevelopOptions, decode_arw2_with_options};
 use sony_card::mp4_meta::{Mp4Metadata, RtmdSample};
 use sony_card::{HexSlice, MediaAsset, MediaKind, SonyCard};
 
@@ -243,6 +243,7 @@ pub struct AppState {
     pub failed_thumbs: HashSet<String>,
     // Lightbox state
     pub decode_mode: DecodeMode,
+    pub raw_opts: RawDevelopOptions,
     pub show_faces: bool,
     pub zoom: f32,
     pub pan: (f32, f32),
@@ -309,6 +310,7 @@ impl AppState {
             pending_thumbs: HashSet::new(),
             failed_thumbs: HashSet::new(),
             decode_mode: DecodeMode::EmbeddedPreview,
+            raw_opts: RawDevelopOptions::default(),
             show_faces: true,
             zoom: 1.0,
             pan: (0.0, 0.0),
@@ -747,7 +749,12 @@ impl AppState {
     pub fn preview_cache_key(&self, asset_id: &str) -> String {
         match self.decode_mode {
             DecodeMode::EmbeddedPreview => format!("{asset_id}:preview"),
-            DecodeMode::Arw2Raw14Bit => format!("{asset_id}:raw"),
+            DecodeMode::Arw2Raw14Bit => format!(
+                "{asset_id}:raw:c{}:l{}:wb{:?}",
+                u8::from(self.raw_opts.apply_sony_color_profile),
+                u8::from(self.raw_opts.apply_lens_profile),
+                self.raw_opts.wb_preset
+            ),
         }
     }
 
@@ -770,7 +777,7 @@ impl AppState {
         if let Some(m) = meta {
             let res = match self.decode_mode {
                 DecodeMode::EmbeddedPreview => m.decode_preview_rgba(p),
-                DecodeMode::Arw2Raw14Bit => decode_arw2_to_rgba(p, &m, 2),
+                DecodeMode::Arw2Raw14Bit => decode_arw2_with_options(p, &m, 2, self.raw_opts),
             };
             if let Ok(img) = res {
                 let hist = RgbHistogram::from_rgba(&img.pixels);
@@ -802,6 +809,7 @@ impl AppState {
             return;
         };
         let mode = self.decode_mode;
+        let raw_opts = self.raw_opts;
         let cached_meta = self.arw_metas.get(&asset.id).cloned();
         self.pending_previews.insert(key.clone());
         let tx = self.tx.clone();
@@ -817,7 +825,8 @@ impl AppState {
                         meta.decode_preview_rgba(&raw_path).map_err(|e| e.to_string())?
                     }
                     DecodeMode::Arw2Raw14Bit => {
-                        decode_arw2_to_rgba(&raw_path, &meta, 2).map_err(|e| e.to_string())?
+                        decode_arw2_with_options(&raw_path, &meta, 2, raw_opts)
+                            .map_err(|e| e.to_string())?
                     }
                 };
                 let hist = RgbHistogram::from_rgba(&img.pixels);

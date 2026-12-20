@@ -251,6 +251,57 @@ pub fn view_inspector(s: &AppState, k: &Kit) -> El {
             .child(kv("Tone Curve", format!("{:?}", m.tone_curve)));
         content = content.child(section_box("Sensor & ARW2", sensor_col));
 
+        let prof = &m.raw_profile;
+        let lp = &prof.lens_profile;
+        let cm_str = prof
+            .color_matrix
+            .map(|c| format!("[{},{},{} …]", c[0], c[1], c[2]))
+            .unwrap_or_else(|| "None".into());
+        let lut_str = prof
+            .tone_lut
+            .as_ref()
+            .map(|l| format!("{} knots", l.input.len()))
+            .unwrap_or_else(|| "None".into());
+        let vig_str = if lp.vignetting_knots.is_empty() {
+            "None".into()
+        } else {
+            let max_v = lp.vignetting_knots.iter().copied().max().unwrap_or(0);
+            format!("0x7032 · {} knots (max {max_v})", lp.vignetting_knots.len())
+        };
+        let dist_str = if lp.distortion_knots.is_empty() {
+            "None".into()
+        } else {
+            let end_v = lp.distortion_knots.last().copied().unwrap_or(0);
+            format!("0x7037 · {} knots (end {end_v})", lp.distortion_knots.len())
+        };
+        let ca_str = if lp.ca_red_knots.is_empty() && lp.ca_blue_knots.is_empty() {
+            "None".into()
+        } else {
+            format!(
+                "0x7035 · {} R / {} B knots",
+                lp.ca_red_knots.len(),
+                lp.ca_blue_knots.len()
+            )
+        };
+        let style_str = format!(
+            "{} · DRO {}",
+            prof.creative_style.as_deref().unwrap_or("—"),
+            prof.dro_mode
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| "—".into())
+        );
+        let prof_col = col()
+            .w_full()
+            .gap(3.0)
+            .child(kv("Color Matrix", cm_str))
+            .child(kv("Tone / DRO LUT", lut_str))
+            .child(kv("WB Presets", format!("{} embedded", prof.wb_presets.len())))
+            .child(kv("Vignetting", vig_str))
+            .child(kv("Distortion", dist_str))
+            .child(kv("Chromatic Ab.", ca_str))
+            .child(kv("Creative / DRO", style_str));
+        content = content.child(section_box("Sony SR2 & Lens Profile", prof_col));
+
         if !m.maker_note.tags.is_empty() {
             let mut mn_col = col().w_full().gap(2.0);
             for (tag, val) in m.maker_note.tags.iter().take(12) {
