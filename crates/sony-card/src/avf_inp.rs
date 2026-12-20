@@ -612,7 +612,7 @@ fn parse_record_body(rec_type: u16, buf: &[u8]) -> (InpRecordBody, Vec<RecordTlv
             (InpRecordBody::Timeline(TimelineRecord { child_ids }), tlvs)
         }
         0x0011 => {
-            if buf.len() < 0x34 {
+            if buf.len() < 0x48 {
                 return (InpRecordBody::Unknown(buf.to_vec()), Vec::new());
             }
             let file_size = read_u64_be(buf, 0x14);
@@ -623,11 +623,15 @@ fn parse_record_body(rec_type: u16, buf: &[u8]) -> (InpRecordBody, Vec<RecordTlv
             let capture_local_raw = read_u32_be(buf, 0x2a);
             let modify_local_raw = read_u32_be(buf, 0x2e);
             let root_dir_id = buf[0x32];
-            let nul_rel = buf[0x33..].iter().position(|&b| b == 0).unwrap_or(0);
-            let relative_path =
-                String::from_utf8_lossy(&buf[0x33..0x33 + nul_rel]).into_owned();
-            let tlv_start = align_up(0x33 + nul_rel + 1, 2);
-            let tlvs = parse_tlvs(buf, tlv_start);
+            // Fixed 21-byte path field at 0x33..0x48 (zero-padded if shorter; no null if len==21).
+            let path_field = &buf[0x33..0x48];
+            let path_end = path_field
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(path_field.len());
+            let relative_path = String::from_utf8_lossy(&path_field[..path_end]).into_owned();
+            // Trailing TLVs always begin at 0x48 (skipping any 0x00 padding inside parse_tlvs).
+            let tlvs = parse_tlvs(buf, 0x48);
 
             let mut timezone_offset_min = None;
             let mut linked_raw_id = None;
@@ -776,7 +780,7 @@ fn parse_record_body(rec_type: u16, buf: &[u8]) -> (InpRecordBody, Vec<RecordTlv
                         .position(|&b| b == 0)
                         .unwrap_or(hdr_entry.len().min(20));
                     signature = String::from_utf8_lossy(&hdr_entry[..nul]).into_owned();
-                    for i in 1..count {
+                    for i in 1..=count {
                         let off = base + i * entry_stride as usize;
                         if off + entry_stride as usize > v.len() {
                             break;
@@ -909,8 +913,7 @@ mod tests {
         rec.extend_from_slice(&0x6763_da7cu32.to_be_bytes()); // capture_local
         rec.extend_from_slice(&0x6763_da7cu32.to_be_bytes()); // modify_local
         rec.push(2); // root_dir_id = DCIM
-        rec.extend_from_slice(b"100MSDCF/ISA07532.ARW\0");
-        rec.push(0); // even align padding
+        rec.extend_from_slice(b"100MSDCF/ISA07532.ARW"); // exact 21-byte path field (0x33..0x48)
         push_tlv(&mut rec, 0x0122, &420i16.to_be_bytes());
         push_tlv(&mut rec, 0x0105, &2341u32.to_be_bytes());
         // Pad to >110B so it spills into slot 2
@@ -1024,7 +1027,7 @@ mod tests {
         match &vid_meta.body {
             InpRecordBody::SceneMetadata(sm) => {
                 assert_eq!(sm.timescale, 90000);
-                assert_eq!(sm.faces.len(), 75);
+                assert_eq!(sm.faces.len(), 76);
                 assert_eq!(sm.signature, "DC7303320222000");
             }
             other => panic!("expected SceneMetadata, got {other:?}"),
