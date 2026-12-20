@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
+pub mod avchd;
 pub mod avf_inp;
 pub mod avf_int;
 pub mod avf_prv;
+pub mod m4root;
 pub mod types;
 
 pub use types::{
