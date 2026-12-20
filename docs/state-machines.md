@@ -282,14 +282,9 @@ stateDiagram-v2
 - **Regression tests:** `rejects_nonexistent_and_non_directory_root` (`sony-card`), `stale_card_loaded_after_close_does_not_resurrect_card`, `out_of_order_card_loaded_does_not_overwrite_newer_card_or_error`, `stale_thumb_and_preview_messages_cannot_poison_new_card_or_closed_state`, `failed_open_clears_old_card_and_shows_error_in_non_home_views`, `app_state_new_with_nonexistent_path_surfaces_error_and_clears_card_path`.
 
 ### Issue 2 — **P0/P1**: Video Player Zombie Playback, Stringly-Typed/Racy FFmpeg Remux State, & Cross-Card Temp Collision
-- **Status:** Open
-- **Evidence:**
-  1. `state.rs:1054-1056`: `self.video_remuxing = false` executes *before* checking `self.video_asset_id == Some(asset_id)` and without any `card_gen` or `req_id`. A stale remux finishing for clip A clears B's busy flag, causing `poll_video_updates()` (`state.rs:979-986`) to spawn duplicate concurrent `ffmpeg` processes.
-  2. `state.rs:888-909`: Remux temp path is `temp_dir/sony_db_viewer_preview_{stem}.mp4` (keyed only by stem `C0001`). Two cards both have `C0001.MP4`, so Card B plays Card A's cached video; interrupted/concurrent ffmpeg runs can read a partial file.
-  3. `state.rs:853, 981`: Uses display text `video_remuxed_note.is_none()` as state-machine guard, conflating UI status text with control flow and blocking retry.
-  4. `state.rs:735-747, 793-800, 842-880`, `main.rs:76-88, 122-129`, `views/mod.rs:152`, `views/viewer.rs:58`: Leaving `Viewer` or selecting a still photo leaves `video_player` alive and playing; `poll()` wakes every 50 ms forever, and `Space` in photo Lightbox toggles the invisible video.
-  5. `state.rs:1056-1067`: `VideoRemuxed(Ok)` arriving while `nav != Viewer` creates a `Player` and calls `play()` in the background.
-- **Planned fix:** Replace `(video_remuxing, video_remuxed_note)` with explicit `VideoRemuxState` enum (`Idle | Remuxing { req_id } | Remuxed { note } | Failed { error }`) + `video_remux_seq: u64`; add `stop_video_player()` and `set_nav()`; guard `VideoRemuxed` by `(card_gen, req_id, asset_id, nav == Viewer)`; hash canonical path + size + mtime for temp filename and write atomically via `.part` + rename; add `retry_video_remux()` + UI button; gate `Space` shortcut on active video asset.
+- **Status:** **Resolved** (Issue 2 commit)
+- **Fix applied:** Replaced `(video_remuxing, video_remuxed_note)` with explicit `VideoRemuxState` (`Idle | Remuxing { req_id } | Remuxed { note } | Failed { error }`) + `video_remux_seq: u64`; added `req_id` to `BgMessage::VideoRemuxed` and guarded `drain_bg()` by `(card_gen, nav == Viewer, video_asset_id, VideoRemuxState::Remuxing { req_id })`; added `stop_video_player()` and `set_nav()` (routing all UI/state navigation transitions through `set_nav` and stopping video when leaving `Viewer` or switching to a still photo); keyed remux temp output via `remux_temp_path()` (64-bit FNV-1a hash of canonical path + file length + mtime nanos) with atomic `.part.{pid}.{req_id}.mp4` → rename; added `retry_video_remux()` and `"Retry Remux"` UI button (`btn-retry-remux`); and gated `Space` playback toggle on the active video asset.
+- **Regression tests:** `stale_video_remux_result_does_not_clear_active_remux_state`, `video_remux_arriving_outside_viewer_does_not_start_playback`, `leaving_viewer_or_selecting_still_tears_down_video_state`, `remux_temp_path_distinguishes_same_stem_across_cards`, `retry_video_remux_transitions_from_failed`.
 
 ### Issue 3 — **P1**: Out-of-Order Preview/Histogram Desync & Permanent Non-Retryable Decode Failures
 - **Status:** Open

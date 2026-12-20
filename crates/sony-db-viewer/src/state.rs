@@ -86,6 +86,44 @@ pub enum DecodeMode {
     Arw2Raw14Bit,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum VideoRemuxState {
+    #[default]
+    Idle,
+    Remuxing { req_id: u64 },
+    Remuxed { note: String },
+    Failed { error: String },
+}
+
+pub fn remux_temp_path(src_path: &Path, stem: &str) -> PathBuf {
+    let canonical = std::fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
+    let meta = std::fs::metadata(src_path).ok();
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime_nanos = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in canonical.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    for b in len.to_le_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    for b in mtime_nanos.to_le_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let safe_stem: String = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    std::env::temp_dir().join(format!("sony_db_viewer_preview_{safe_stem}_{hash:016x}.mp4"))
+}
+
 #[derive(Debug, Clone)]
 pub struct NormalizedFaceBox {
     pub x: f32,
@@ -146,6 +184,7 @@ pub enum BgMessage {
     },
     VideoRemuxed {
         card_gen: u64,
+        req_id: u64,
         asset_id: String,
         result: Result<PathBuf, String>,
     },
@@ -262,8 +301,8 @@ pub struct AppState {
     pub video_asset_id: Option<String>,
     pub video_player: Option<Player>,
     pub video_filmstrip: Option<Thumbnails>,
-    pub video_remuxing: bool,
-    pub video_remuxed_note: Option<String>,
+    pub video_remux_state: VideoRemuxState,
+    pub video_remux_seq: u64,
     pub video_last_time: f64,
     pub video_rtmd_sample: Option<RtmdSample>,
     pub video_rtmd_frame: Option<usize>,
@@ -329,8 +368,8 @@ impl AppState {
             video_asset_id: None,
             video_player: None,
             video_filmstrip: None,
-            video_remuxing: false,
-            video_remuxed_note: None,
+            video_remux_state: VideoRemuxState::Idle,
+            video_remux_seq: 0,
             video_last_time: 0.0,
             video_rtmd_sample: None,
             video_rtmd_frame: None,
@@ -352,10 +391,28 @@ impl AppState {
         s
     }
 
-    fn clear_card_session_state(&mut self) {
+    pub fn set_nav(&mut self, target: NavSection) {
+        if self.nav == NavSection::Viewer && target != NavSection::Viewer {
+            self.stop_video_player();
+        }
+        self.nav = target;
+    }
+
+    pub fn stop_video_player(&mut self) {
         if let Some(p) = &self.video_player {
             p.pause();
         }
+        self.video_asset_id = None;
+        self.video_player = None;
+        self.video_filmstrip = None;
+        self.video_remux_state = VideoRemuxState::Idle;
+        self.video_last_time = 0.0;
+        self.video_rtmd_sample = None;
+        self.video_rtmd_frame = None;
+    }
+
+    fn clear_card_session_state(&mut self) {
+        self.stop_video_player();
         self.card = None;
         self.card_path = None;
         self.loading_card = false;
@@ -373,14 +430,6 @@ impl AppState {
         self.previews.clear();
         self.pending_previews.clear();
         self.preview_errors.clear();
-        self.video_asset_id = None;
-        self.video_player = None;
-        self.video_filmstrip = None;
-        self.video_remuxing = false;
-        self.video_remuxed_note = None;
-        self.video_last_time = 0.0;
-        self.video_rtmd_sample = None;
-        self.video_rtmd_frame = None;
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
         self.lightbox_swipe_accum = 0.0;
@@ -445,9 +494,9 @@ impl AppState {
         );
         if !card.assets.is_empty() {
             self.selected_asset_idx = Some(0);
-            self.nav = NavSection::Gallery;
+            self.set_nav(NavSection::Gallery);
         } else if matches!(self.nav, NavSection::Home | NavSection::Viewer) {
-            self.nav = NavSection::Overview;
+            self.set_nav(NavSection::Overview);
         }
         let rec_path = default_recent_cards_path();
         record_recent_card_to(rec_path.as_deref(), &mut self.recent_cards, path);
@@ -827,6 +876,9 @@ impl AppState {
             self.ensure_video_player(&asset);
             return;
         }
+        if self.video_player.is_some() || self.video_asset_id.is_some() {
+            self.stop_video_player();
+        }
         let key = self.preview_cache_key(&asset.id);
         if self.previews.contains_key(&key)
             || self.pending_previews.contains(&key)
@@ -873,6 +925,21 @@ impl AppState {
         });
     }
 
+    pub fn retry_video_remux(&mut self) {
+        if !matches!(self.video_remux_state, VideoRemuxState::Failed { .. }) {
+            return;
+        }
+        let Some(asset) = self.selected_asset().cloned() else {
+            return;
+        };
+        if !matches!(asset.kind, MediaKind::VideoMp4 | MediaKind::VideoMts) {
+            return;
+        }
+        if let Some(vp) = asset.video_path.clone() {
+            self.start_video_remux(asset.id, vp, asset.stem);
+        }
+    }
+
     pub fn ensure_video_player(&mut self, asset: &MediaAsset) {
         let Some(path) = asset.video_path.as_ref() else {
             return;
@@ -883,13 +950,13 @@ impl AppState {
             // Check if Windows Media Foundation failed on XAVC S `twos` LPCM audio; if so, remux via ffmpeg!
             if let Some(p) = &self.video_player
                 && matches!(p.state(), PlayerState::Failed(_))
-                && !self.video_remuxing
-                && self.video_remuxed_note.is_none()
+                && self.video_remux_state == VideoRemuxState::Idle
             {
                 self.start_video_remux(asset.id.clone(), path.clone(), asset.stem.clone());
             }
             return;
         }
+        self.stop_video_player();
         let src = MediaSource::from(path.to_string_lossy().into_owned());
         let player = Player::new(src.clone());
         player.set_looping(true);
@@ -902,8 +969,7 @@ impl AppState {
         self.video_asset_id = Some(asset.id.clone());
         self.video_player = Some(player);
         self.video_filmstrip = None;
-        self.video_remuxing = false;
-        self.video_remuxed_note = None;
+        self.video_remux_state = VideoRemuxState::Idle;
         self.video_last_time = 0.0;
         self.video_rtmd_frame = Some(0);
         self.video_rtmd_sample = asset
@@ -914,13 +980,15 @@ impl AppState {
     }
 
     fn start_video_remux(&mut self, asset_id: String, src_path: PathBuf, stem: String) {
-        self.video_remuxing = true;
-        self.video_remuxed_note = Some("Remuxing XAVC S LPCM audio → AAC for Windows playback…".into());
+        self.video_remux_seq = self.video_remux_seq.wrapping_add(1);
+        let req_id = self.video_remux_seq;
+        self.video_remux_state = VideoRemuxState::Remuxing { req_id };
         let card_gen = self.card_gen;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
-            let out_path = std::env::temp_dir().join(format!("sony_db_viewer_preview_{stem}.mp4"));
+            let out_path = remux_temp_path(&src_path, &stem);
+            let part_path = out_path.with_extension(format!("part.{}.{req_id}.mp4", std::process::id()));
             let res = if out_path.exists()
                 && std::fs::metadata(&out_path)
                     .map(|m| m.len() > 1024)
@@ -939,14 +1007,25 @@ impl AppState {
                         "aac",
                         "-b:a",
                         "192k",
-                        &out_path.to_string_lossy(),
+                        &part_path.to_string_lossy(),
                     ])
                     .output()
                     .map_err(|e| format!("ffmpeg launch failed: {e}"))
                     .and_then(|o| {
                         if o.status.success() {
-                            Ok(out_path)
+                            match std::fs::rename(&part_path, &out_path) {
+                                Ok(()) => Ok(out_path),
+                                Err(_) if out_path.exists() => {
+                                    let _ = std::fs::remove_file(&part_path);
+                                    Ok(out_path)
+                                }
+                                Err(e) => {
+                                    let _ = std::fs::remove_file(&part_path);
+                                    Err(format!("remux rename failed: {e}"))
+                                }
+                            }
                         } else {
+                            let _ = std::fs::remove_file(&part_path);
                             Err(format!(
                                 "ffmpeg exited {}: {}",
                                 o.status,
@@ -960,6 +1039,7 @@ impl AppState {
             };
             let _ = tx.send(BgMessage::VideoRemuxed {
                 card_gen,
+                req_id,
                 asset_id,
                 result: res,
             });
@@ -1013,8 +1093,7 @@ impl AppState {
                 }
             }
             if matches!(p.state(), PlayerState::Failed(_))
-                && !self.video_remuxing
-                && self.video_remuxed_note.is_none()
+                && self.video_remux_state == VideoRemuxState::Idle
                 && let Some(vp) = asset.video_path.clone()
             {
                 self.start_video_remux(asset.id, vp, asset.stem);
@@ -1111,34 +1190,36 @@ impl AppState {
                 }
                 BgMessage::VideoRemuxed {
                     card_gen,
+                    req_id,
                     asset_id,
                     result,
                 } => {
-                    if card_gen != self.card_gen {
+                    if card_gen != self.card_gen
+                        || self.nav != NavSection::Viewer
+                        || self.video_asset_id.as_deref() != Some(asset_id.as_str())
+                        || self.video_remux_state != (VideoRemuxState::Remuxing { req_id })
+                    {
                         continue;
                     }
-                    self.video_remuxing = false;
-                    if self.video_asset_id.as_deref() == Some(asset_id.as_str()) {
-                        match result {
-                            Ok(temp_mp4) => {
-                                let src = MediaSource::from(temp_mp4.to_string_lossy().into_owned());
-                                let player = Player::new(src);
-                                player.set_looping(true);
-                                player.set_muted(true);
-                                if let Some(w) = &self.waker {
-                                    player.set_waker(w.clone());
-                                }
-                                player.play();
-                                self.video_player = Some(player);
-                                self.video_filmstrip = None;
-                                self.video_remuxed_note = Some(
-                                    "Audio remuxed to AAC in temp dir for Windows playback (original on card untouched)"
-                                        .into(),
-                                );
+                    match result {
+                        Ok(temp_mp4) => {
+                            let src = MediaSource::from(temp_mp4.to_string_lossy().into_owned());
+                            let player = Player::new(src);
+                            player.set_looping(true);
+                            player.set_muted(true);
+                            if let Some(w) = &self.waker {
+                                player.set_waker(w.clone());
                             }
-                            Err(e) => {
-                                self.video_remuxed_note = Some(format!("Remux failed: {e}"));
-                            }
+                            player.play();
+                            self.video_player = Some(player);
+                            self.video_filmstrip = None;
+                            self.video_remux_state = VideoRemuxState::Remuxed {
+                                note: "Audio remuxed to AAC in temp dir for Windows playback (original on card untouched)"
+                                    .into(),
+                            };
+                        }
+                        Err(e) => {
+                            self.video_remux_state = VideoRemuxState::Failed { error: e };
                         }
                     }
                 }
@@ -1171,7 +1252,7 @@ impl AppState {
     pub fn close_card(&mut self) {
         self.card_gen = self.card_gen.wrapping_add(1);
         self.clear_card_session_state();
-        self.nav = NavSection::Home;
+        self.set_nav(NavSection::Home);
         self.status_line = "Ready — open a Sony camera memory card folder".into();
     }
 

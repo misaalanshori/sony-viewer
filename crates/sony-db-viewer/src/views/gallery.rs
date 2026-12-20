@@ -225,14 +225,14 @@ pub fn view_gallery(s: &AppState, k: &Kit) -> El {
                 .border(if selected { 1.5 } else { 1.0 }, border_color)
                 .on_press(move |st: &mut AppState| {
                     if st.selected_asset_idx == Some(idx) {
-                        st.nav = NavSection::Viewer;
+                        st.set_nav(NavSection::Viewer);
                     } else {
                         st.selected_asset_idx = Some(idx);
                     }
                 })
                 .on_double_press(move |st: &mut AppState| {
                     st.selected_asset_idx = Some(idx);
-                    st.nav = NavSection::Viewer;
+                    st.set_nav(NavSection::Viewer);
                 })
                 .child(thumb_well)
                 .child(

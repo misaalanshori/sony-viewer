@@ -173,9 +173,9 @@ pub fn view_home(s: &AppState, k: &Kit) -> El {
                         .control_size(ControlSize::Small)
                         .on_press(|st: &mut AppState| {
                             if st.card.as_ref().is_some_and(|c| !c.assets.is_empty()) {
-                                st.nav = NavSection::Gallery;
+                                st.set_nav(NavSection::Gallery);
                             } else {
-                                st.nav = NavSection::Overview;
+                                st.set_nav(NavSection::Overview);
                             }
                         })
                         .build(k)

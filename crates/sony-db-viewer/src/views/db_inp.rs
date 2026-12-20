@@ -488,7 +488,7 @@ fn render_record_detail(rec: &InpRecord, s: &AppState, k: &Kit) -> El {
                         .variant(ButtonVariant::Contrast)
                         .on_press(move |st: &mut AppState| {
                             if st.select_by_stem(&stem) {
-                                st.nav = NavSection::Viewer;
+                                st.set_nav(NavSection::Viewer);
                             }
                         })
                         .build(k),

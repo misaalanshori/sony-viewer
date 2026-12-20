@@ -5,7 +5,7 @@ use rune::{
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use sony_card::{MediaKind, RawDevelopOptions, WbPresetChoice, format_duration_ms};
 
-use crate::state::{AppState, DecodeMode, NavSection, transform_face_box};
+use crate::state::{AppState, DecodeMode, NavSection, VideoRemuxState, transform_face_box};
 use crate::theme;
 
 pub fn view_viewer(s: &AppState, k: &Kit) -> El {
@@ -24,7 +24,7 @@ pub fn view_viewer(s: &AppState, k: &Kit) -> El {
                 Button::new("Back to Gallery")
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::Contrast)
-                    .on_press(|st: &mut AppState| st.nav = NavSection::Gallery)
+                    .on_press(|st: &mut AppState| st.set_nav(NavSection::Gallery))
                     .build(k),
             );
     };
@@ -55,7 +55,7 @@ fn view_photo_lightbox(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> 
             Button::new("← Gallery")
                 .control_size(ControlSize::Small)
                 .variant(ButtonVariant::Ghost)
-                .on_press(|st: &mut AppState| st.nav = NavSection::Gallery)
+                .on_press(|st: &mut AppState| st.set_nav(NavSection::Gallery))
                 .build(k),
         )
         .child(
@@ -512,7 +512,7 @@ fn view_video_player(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> El
             Button::new("← Gallery")
                 .control_size(ControlSize::Small)
                 .variant(ButtonVariant::Ghost)
-                .on_press(|st: &mut AppState| st.nav = NavSection::Gallery)
+                .on_press(|st: &mut AppState| st.set_nav(NavSection::Gallery))
                 .build(k),
         )
         .child(
@@ -525,20 +525,39 @@ fn view_video_player(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> El
             .color(k.c.text_strong),
         )
         .child(el().grow(1.0))
-        .child(
-            text(
-                s.video_remuxed_note
-                    .as_deref()
-                    .unwrap_or("Native rune::Player"),
-            )
-            .font(k.ty.small)
-            .color(if s.video_remuxed_note.is_some() {
-                theme::status_warn(s.dark)
-            } else {
-                theme::status_ok(s.dark)
-            })
-            .truncate(),
-        );
+        .child(match &s.video_remux_state {
+            VideoRemuxState::Idle => text("Native rune::Player")
+                .font(k.ty.small)
+                .color(theme::status_ok(s.dark))
+                .truncate(),
+            VideoRemuxState::Remuxing { .. } => {
+                text("Remuxing XAVC S LPCM audio → AAC for Windows playback…")
+                    .font(k.ty.small)
+                    .color(theme::status_warn(s.dark))
+                    .truncate()
+            }
+            VideoRemuxState::Remuxed { note } => text(note)
+                .font(k.ty.small)
+                .color(theme::status_ok(s.dark))
+                .truncate(),
+            VideoRemuxState::Failed { error } => row()
+                .gap(6.0)
+                .items_center()
+                .child(
+                    text(format!("Remux failed: {error}"))
+                        .font(k.ty.small)
+                        .color(theme::status_err(s.dark))
+                        .truncate(),
+                )
+                .child(
+                    Button::new("Retry Remux")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState| st.retry_video_remux())
+                        .build(k)
+                        .key("btn-retry-remux"),
+                ),
+        });
 
     let (state_label, cur_time, dur, is_playing, is_muted, is_loop) = match &s.video_player {
         Some(p) => {

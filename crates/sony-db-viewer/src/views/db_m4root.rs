@@ -165,7 +165,7 @@ pub fn view_db_m4root(s: &AppState, k: &Kit) -> El {
                                 .variant(ButtonVariant::Contrast)
                                 .on_press(move |st: &mut AppState| {
                                     st.selected_asset_idx = Some(idx);
-                                    st.nav = NavSection::Viewer;
+                                    st.set_nav(NavSection::Viewer);
                                 })
                                 .build(k),
                         ),

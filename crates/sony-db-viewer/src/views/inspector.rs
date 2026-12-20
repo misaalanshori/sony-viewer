@@ -68,7 +68,7 @@ pub fn view_inspector(s: &AppState, k: &Kit) -> El {
         })
         .control_size(ControlSize::Small)
         .variant(ButtonVariant::Contrast)
-        .on_press(|st: &mut AppState| st.nav = NavSection::Viewer)
+        .on_press(|st: &mut AppState| st.set_nav(NavSection::Viewer))
         .build(k),
     );
     if let Some(p) = asset.primary_path() {

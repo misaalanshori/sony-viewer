@@ -149,7 +149,7 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             .icon(icon)
             .height(30.0)
             .selected(s.nav == target)
-            .on_select(move |st: &mut AppState, _| st.nav = target);
+            .on_select(move |st: &mut AppState, _| st.set_nav(target));
         if let Some(n) = count {
             r = r.detail(n.to_string());
         }

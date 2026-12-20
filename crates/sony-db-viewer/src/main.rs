@@ -5,7 +5,7 @@ mod theme;
 mod views;
 
 use rune::{App, AppSpec, Key, KeyEvent, Tx, Waker};
-use state::{AppState, DecodeMode, NavSection};
+use state::{AppState, DecodeMode, NavSection, VideoRemuxState};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -83,7 +83,7 @@ fn poll(s: &mut AppState, _dt: f64, tx: &mut Tx) -> bool {
         || s.scanning_drives
         || !s.pending_thumbs.is_empty()
         || !s.pending_previews.is_empty()
-        || s.video_remuxing
+        || matches!(s.video_remux_state, VideoRemuxState::Remuxing { .. })
         || s.video_player.as_ref().is_some_and(|p| p.is_playing())
     {
         tx.wake_after(Duration::from_millis(50));
@@ -120,7 +120,11 @@ fn on_key(s: &mut AppState, event: &KeyEvent, _tx: &mut Tx) -> bool {
         }
         Key::Text(t) if t.eq_ignore_ascii_case("f") => s.show_faces = !s.show_faces,
         Key::Text(t) if t == " " => {
-            if let Some(p) = &s.video_player {
+            if let Some(asset) = s.selected_asset()
+                && matches!(asset.kind, sony_card::MediaKind::VideoMp4 | sony_card::MediaKind::VideoMts)
+                && s.video_asset_id.as_deref() == Some(asset.id.as_str())
+                && let Some(p) = &s.video_player
+            {
                 if p.is_playing() {
                     p.pause();
                 } else {
@@ -1421,5 +1425,129 @@ mod tests {
         assert!(s.card.is_none());
         assert!(s.card_path.is_none(), "phantom card_path must not remain");
         assert!(s.error_banner.is_some(), "missing CLI path must surface error");
+    }
+
+    #[test]
+    fn stale_video_remux_result_does_not_clear_active_remux_state() {
+        let mut s = synthetic_app_state();
+        s.set_nav(NavSection::Viewer);
+        s.video_asset_id = Some("vid-C0002".into());
+        s.video_remux_state = VideoRemuxState::Remuxing { req_id: 2 };
+        let _ = s.tx.send(crate::state::BgMessage::VideoRemuxed {
+            card_gen: s.card_gen,
+            req_id: 1,
+            asset_id: "vid-C0001".into(),
+            result: Err("stale clip error".into()),
+        });
+        let _ = s.tx.send(crate::state::BgMessage::VideoRemuxed {
+            card_gen: s.card_gen,
+            req_id: 1,
+            asset_id: "vid-C0002".into(),
+            result: Err("stale req_id error".into()),
+        });
+        s.drain_bg();
+        assert_eq!(
+            s.video_remux_state,
+            VideoRemuxState::Remuxing { req_id: 2 },
+            "stale VideoRemuxed must not clear active remux state"
+        );
+    }
+
+    #[test]
+    fn video_remux_arriving_outside_viewer_does_not_start_playback() {
+        let mut s = synthetic_app_state();
+        s.set_nav(NavSection::Gallery);
+        s.video_asset_id = Some("vid-C0001".into());
+        s.video_remux_state = VideoRemuxState::Remuxing { req_id: 1 };
+        let fake_mp4 = std::env::temp_dir().join("sony_issue2_outside_viewer.mp4");
+        let _ = s.tx.send(crate::state::BgMessage::VideoRemuxed {
+            card_gen: s.card_gen,
+            req_id: 1,
+            asset_id: "vid-C0001".into(),
+            result: Ok(fake_mp4),
+        });
+        s.drain_bg();
+        assert!(
+            s.video_player.is_none(),
+            "VideoRemuxed arriving outside Viewer must not create/play background video player"
+        );
+    }
+
+    #[test]
+    fn leaving_viewer_or_selecting_still_tears_down_video_state() {
+        let mut s = synthetic_app_state();
+        assert!(s.select_by_stem("C0001"));
+        s.set_nav(NavSection::Viewer);
+        s.video_asset_id = Some("vid-C0001".into());
+        s.video_remux_state = VideoRemuxState::Remuxed {
+            note: "remuxed".into(),
+        };
+        s.video_last_time = 12.5;
+        s.video_rtmd_frame = Some(42);
+
+        s.set_nav(NavSection::Gallery);
+        assert!(s.video_asset_id.is_none());
+        assert!(s.video_player.is_none());
+        assert_eq!(s.video_remux_state, VideoRemuxState::Idle);
+        assert_eq!(s.video_last_time, 0.0);
+        assert!(s.video_rtmd_frame.is_none());
+
+        // Also switching from video to a still photo while in Viewer stops video state.
+        s.set_nav(NavSection::Viewer);
+        s.video_asset_id = Some("vid-C0001".into());
+        s.video_remux_state = VideoRemuxState::Remuxing { req_id: 9 };
+        assert!(s.select_by_stem("ISA07532"));
+        s.ensure_selected_preview();
+        assert!(s.video_asset_id.is_none());
+        assert_eq!(s.video_remux_state, VideoRemuxState::Idle);
+    }
+
+    #[test]
+    fn remux_temp_path_distinguishes_same_stem_across_cards() {
+        let base = std::env::temp_dir().join(format!("sony_remux_key_test_{}", std::process::id()));
+        let dir_a = base.join("card_a");
+        let dir_b = base.join("card_b");
+        let _ = std::fs::create_dir_all(&dir_a);
+        let _ = std::fs::create_dir_all(&dir_b);
+        let a = dir_a.join("C0001.MP4");
+        let b = dir_b.join("C0001.MP4");
+        std::fs::write(&a, b"card-a-video").unwrap();
+        std::fs::write(&b, b"card-b-video").unwrap();
+        let pa = crate::state::remux_temp_path(&a, "C0001");
+        let pb = crate::state::remux_temp_path(&b, "C0001");
+        let _ = std::fs::remove_dir_all(&base);
+        assert_ne!(
+            pa, pb,
+            "same-stem videos from different cards must map to distinct temp paths"
+        );
+    }
+
+    #[test]
+    fn retry_video_remux_transitions_from_failed() {
+        let mut s = synthetic_app_state();
+        assert!(s.select_by_stem("C0001"));
+        if let Some(card) = &mut s.card
+            && let Some(v) = card.assets.iter_mut().find(|a| a.stem == "C0001")
+        {
+            v.video_path = Some(PathBuf::from(r"Z:\__missing_retry_clip__.MP4"));
+        }
+        s.set_nav(NavSection::Viewer);
+        s.video_remux_state = VideoRemuxState::Failed {
+            error: "boom".into(),
+        };
+        s.retry_video_remux();
+        assert!(
+            matches!(s.video_remux_state, VideoRemuxState::Remuxing { .. }),
+            "retry_video_remux must transition Failed -> Remuxing"
+        );
+        // Cleanly drain the background failure so no stray thread holds state.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while matches!(s.video_remux_state, VideoRemuxState::Remuxing { .. })
+            && std::time::Instant::now() < deadline
+        {
+            let _ = s.drain_bg();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        s.stop_video_player();
     }
 }
