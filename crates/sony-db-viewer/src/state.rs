@@ -2,9 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use rune::{Pixels, TextEdit, Waker};
+use rune::{MediaSource, Pixels, Player, PlayerState, TextEdit, ThumbnailPrecision, Thumbnails, Waker};
 use rune_kit::shell::PaneState;
 use sony_card::arw::{ArwMetadata, RgbHistogram, decode_jpeg_rgba};
+use sony_card::arw2_raw::decode_arw2_to_rgba;
+use sony_card::mp4_meta::{Mp4Metadata, RtmdSample};
 use sony_card::{HexSlice, MediaAsset, MediaKind, SonyCard};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +78,51 @@ impl SortOrder {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeMode {
+    EmbeddedPreview,
+    Arw2Raw14Bit,
+}
+
+#[derive(Debug, Clone)]
+pub struct NormalizedFaceBox {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub label: String,
+}
+
+/// Transforms a Sony `0x0032` face detection box from native sensor coords `(x, y, w, h)`
+/// inside `(src_w, src_h)` into normalized `[0..1]` display coords after EXIF orientation.
+pub fn transform_face_box(
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    src_w: f32,
+    src_h: f32,
+    orientation: u16,
+    label: String,
+) -> NormalizedFaceBox {
+    let sw = src_w.max(1.0);
+    let sh = src_h.max(1.0);
+    let (fx, fy, fw, fh) = (x as f32, y as f32, w as f32, h as f32);
+    let (nx, ny, nw, nh) = match orientation {
+        8 => (fy / sh, (sw - fx - fw) / sw, fh / sh, fw / sw),
+        6 => ((sh - fy - fh) / sh, fx / sw, fh / sh, fw / sw),
+        3 => ((sw - fx - fw) / sw, (sh - fy - fh) / sh, fw / sw, fh / sh),
+        _ => (fx / sw, fy / sh, fw / sw, fh / sh),
+    };
+    NormalizedFaceBox {
+        x: nx.clamp(0.0, 1.0),
+        y: ny.clamp(0.0, 1.0),
+        w: nw.clamp(0.0, 1.0 - nx.clamp(0.0, 1.0)),
+        h: nh.clamp(0.0, 1.0 - ny.clamp(0.0, 1.0)),
+        label,
+    }
+}
+
 pub enum BgMessage {
     CardLoaded {
         path: PathBuf,
@@ -86,6 +133,14 @@ pub enum BgMessage {
         pixels: Option<(u32, u32, Vec<u8>)>,
         arw_meta: Option<Box<ArwMetadata>>,
         histogram: Option<Box<RgbHistogram>>,
+    },
+    PreviewLoaded {
+        key: String,
+        result: Result<(u32, u32, Vec<u8>, Box<RgbHistogram>), String>,
+    },
+    VideoRemuxed {
+        asset_id: String,
+        result: Result<PathBuf, String>,
     },
 }
 
@@ -111,6 +166,23 @@ pub struct AppState {
     pub histograms: HashMap<String, RgbHistogram>,
     pub pending_thumbs: HashSet<String>,
     pub failed_thumbs: HashSet<String>,
+    // Lightbox state
+    pub decode_mode: DecodeMode,
+    pub show_faces: bool,
+    pub zoom: f32,
+    pub pan: (f32, f32),
+    pub previews: HashMap<String, (Pixels, u32, u32)>,
+    pub pending_previews: HashSet<String>,
+    pub preview_errors: HashMap<String, String>,
+    // Video player state
+    pub video_asset_id: Option<String>,
+    pub video_player: Option<Player>,
+    pub video_filmstrip: Option<Thumbnails>,
+    pub video_remuxing: bool,
+    pub video_remuxed_note: Option<String>,
+    pub video_last_time: f64,
+    pub video_rtmd_sample: Option<RtmdSample>,
+    pub video_rtmd_frame: Option<usize>,
     // DB cross-jump target
     pub selected_inp_id: Option<u32>,
     pub selected_prv_idx: Option<usize>,
@@ -149,6 +221,21 @@ impl AppState {
             histograms: HashMap::new(),
             pending_thumbs: HashSet::new(),
             failed_thumbs: HashSet::new(),
+            decode_mode: DecodeMode::EmbeddedPreview,
+            show_faces: true,
+            zoom: 1.0,
+            pan: (0.0, 0.0),
+            previews: HashMap::new(),
+            pending_previews: HashSet::new(),
+            preview_errors: HashMap::new(),
+            video_asset_id: None,
+            video_player: None,
+            video_filmstrip: None,
+            video_remuxing: false,
+            video_remuxed_note: None,
+            video_last_time: 0.0,
+            video_rtmd_sample: None,
+            video_rtmd_frame: None,
             selected_inp_id: None,
             selected_prv_idx: None,
             hex_file_path: None,
@@ -177,6 +264,18 @@ impl AppState {
         self.histograms.clear();
         self.pending_thumbs.clear();
         self.failed_thumbs.clear();
+        self.previews.clear();
+        self.pending_previews.clear();
+        self.preview_errors.clear();
+        self.video_asset_id = None;
+        self.video_player = None;
+        self.video_filmstrip = None;
+        self.video_remuxing = false;
+        self.video_remuxed_note = None;
+        self.video_rtmd_sample = None;
+        self.video_rtmd_frame = None;
+        self.zoom = 1.0;
+        self.pan = (0.0, 0.0);
         self.lens_filter = None;
         self.hex_slice = None;
         self.hex_error = None;
@@ -446,6 +545,256 @@ impl AppState {
         self.open_hex_file(path, label, next);
     }
 
+    pub fn step_selected_asset(&mut self, delta: isize) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        if card.assets.is_empty() {
+            return;
+        }
+        let cur = self.selected_asset_idx.unwrap_or(0) as isize;
+        let len = card.assets.len() as isize;
+        let next = (cur + delta).rem_euclid(len) as usize;
+        self.selected_asset_idx = Some(next);
+        self.zoom = 1.0;
+        self.pan = (0.0, 0.0);
+    }
+
+    pub fn preview_cache_key(&self, asset_id: &str) -> String {
+        match self.decode_mode {
+            DecodeMode::EmbeddedPreview => format!("{asset_id}:preview"),
+            DecodeMode::Arw2Raw14Bit => format!("{asset_id}:raw"),
+        }
+    }
+
+    pub fn preload_selected_preview_sync(&mut self) {
+        let Some(asset) = self.selected_asset().cloned() else {
+            return;
+        };
+        let key = self.preview_cache_key(&asset.id);
+        if self.previews.contains_key(&key) {
+            return;
+        }
+        let Some(p) = asset.raw_path.as_deref() else {
+            return;
+        };
+        let meta = self
+            .arw_metas
+            .get(&asset.id)
+            .cloned()
+            .or_else(|| ArwMetadata::open(p).ok());
+        if let Some(m) = meta {
+            let res = match self.decode_mode {
+                DecodeMode::EmbeddedPreview => m.decode_preview_rgba(p),
+                DecodeMode::Arw2Raw14Bit => decode_arw2_to_rgba(p, &m, 2),
+            };
+            if let Ok(img) = res {
+                let hist = RgbHistogram::from_rgba(&img.pixels);
+                let (w, h) = (img.width, img.height);
+                self.previews
+                    .insert(key, (Pixels::from_rgba(w, h, img.pixels), w, h));
+                self.histograms.insert(asset.id.clone(), hist);
+            }
+            self.arw_metas.entry(asset.id).or_insert(m);
+        }
+    }
+
+    pub fn ensure_selected_preview(&mut self) {
+        let Some(asset) = self.selected_asset().cloned() else {
+            return;
+        };
+        if matches!(asset.kind, MediaKind::VideoMp4 | MediaKind::VideoMts) {
+            self.ensure_video_player(&asset);
+            return;
+        }
+        let key = self.preview_cache_key(&asset.id);
+        if self.previews.contains_key(&key)
+            || self.pending_previews.contains(&key)
+            || self.preview_errors.contains_key(&key)
+        {
+            return;
+        }
+        let Some(raw_path) = asset.raw_path.clone() else {
+            return;
+        };
+        let mode = self.decode_mode;
+        let cached_meta = self.arw_metas.get(&asset.id).cloned();
+        self.pending_previews.insert(key.clone());
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let meta = match cached_meta {
+                    Some(m) => m,
+                    None => ArwMetadata::open(&raw_path).map_err(|e| e.to_string())?,
+                };
+                let img = match mode {
+                    DecodeMode::EmbeddedPreview => {
+                        meta.decode_preview_rgba(&raw_path).map_err(|e| e.to_string())?
+                    }
+                    DecodeMode::Arw2Raw14Bit => {
+                        decode_arw2_to_rgba(&raw_path, &meta, 2).map_err(|e| e.to_string())?
+                    }
+                };
+                let hist = RgbHistogram::from_rgba(&img.pixels);
+                Ok((img.width, img.height, img.pixels, Box::new(hist)))
+            })();
+            let _ = tx.send(BgMessage::PreviewLoaded { key, result });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn ensure_video_player(&mut self, asset: &MediaAsset) {
+        let Some(path) = asset.video_path.as_ref() else {
+            return;
+        };
+        if self.video_asset_id.as_deref() == Some(asset.id.as_str())
+            && self.video_player.is_some()
+        {
+            // Check if Windows Media Foundation failed on XAVC S `twos` LPCM audio; if so, remux via ffmpeg!
+            if let Some(p) = &self.video_player
+                && matches!(p.state(), PlayerState::Failed(_))
+                && !self.video_remuxing
+                && self.video_remuxed_note.is_none()
+            {
+                self.start_video_remux(asset.id.clone(), path.clone(), asset.stem.clone());
+            }
+            return;
+        }
+        let src = MediaSource::from(path.to_string_lossy().into_owned());
+        let player = Player::new(src.clone());
+        player.set_looping(true);
+        player.set_muted(true);
+        if let Some(w) = &self.waker {
+            player.set_waker(w.clone());
+        }
+        player.play();
+
+        self.video_asset_id = Some(asset.id.clone());
+        self.video_player = Some(player);
+        self.video_filmstrip = None;
+        self.video_remuxing = false;
+        self.video_remuxed_note = None;
+        self.video_last_time = 0.0;
+        self.video_rtmd_frame = Some(0);
+        self.video_rtmd_sample = asset
+            .mp4_meta
+            .as_ref()
+            .and_then(|m| m.rtmd_track.as_ref())
+            .and_then(|rt| rt.sampled_frames.first().cloned());
+    }
+
+    fn start_video_remux(&mut self, asset_id: String, src_path: PathBuf, stem: String) {
+        self.video_remuxing = true;
+        self.video_remuxed_note = Some("Remuxing XAVC S LPCM audio → AAC for Windows playback…".into());
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let out_path = std::env::temp_dir().join(format!("sony_db_viewer_preview_{stem}.mp4"));
+            let res = if out_path.exists()
+                && std::fs::metadata(&out_path)
+                    .map(|m| m.len() > 1024)
+                    .unwrap_or(false)
+            {
+                Ok(out_path)
+            } else {
+                std::process::Command::new("ffmpeg")
+                    .args([
+                        "-y",
+                        "-i",
+                        &src_path.to_string_lossy(),
+                        "-c:v",
+                        "copy",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "192k",
+                        &out_path.to_string_lossy(),
+                    ])
+                    .output()
+                    .map_err(|e| format!("ffmpeg launch failed: {e}"))
+                    .and_then(|o| {
+                        if o.status.success() {
+                            Ok(out_path)
+                        } else {
+                            Err(format!(
+                                "ffmpeg exited {}: {}",
+                                o.status,
+                                String::from_utf8_lossy(&o.stderr)
+                                    .lines()
+                                    .last()
+                                    .unwrap_or("")
+                            ))
+                        }
+                    })
+            };
+            let _ = tx.send(BgMessage::VideoRemuxed {
+                asset_id,
+                result: res,
+            });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn poll_video_updates(&mut self) -> bool {
+        let mut changed = false;
+        let Some(asset) = self.selected_asset().cloned() else {
+            return false;
+        };
+        if !matches!(asset.kind, MediaKind::VideoMp4 | MediaKind::VideoMts) {
+            return false;
+        }
+        if let Some(p) = &self.video_player {
+            let t = p.time();
+            if (t - self.video_last_time).abs() > 0.02 {
+                self.video_last_time = t;
+                changed = true;
+            }
+            if self.video_filmstrip.is_none()
+                && let Some(dur) = p.duration().filter(|d| *d > 0.0)
+            {
+                let times = (0..8).map(|i| (i as f64 + 0.5) * dur / 8.0);
+                let mut req = Thumbnails::request(p.source().clone())
+                    .times(times)
+                    .max_size(160)
+                    .precision(ThumbnailPrecision::NearestKeyframe);
+                if let Some(w) = &self.waker {
+                    req = req.waker(w.clone());
+                }
+                self.video_filmstrip = Some(req.start());
+                changed = true;
+            }
+            if let Some(rtmd) = asset.mp4_meta.as_ref().and_then(|m| m.rtmd_track.as_ref())
+                && let Some(vp) = asset.video_path.as_deref()
+            {
+                let fps = p
+                    .frame_duration()
+                    .filter(|d| *d > 0.0)
+                    .map(|d| 1.0 / d)
+                    .unwrap_or(59.94);
+                let fidx = ((t * fps).round() as usize).min(rtmd.sample_count.saturating_sub(1) as usize);
+                if self.video_rtmd_frame != Some(fidx) {
+                    self.video_rtmd_frame = Some(fidx);
+                    self.video_rtmd_sample = Mp4Metadata::read_rtmd_sample(vp, rtmd, fidx).ok();
+                    changed = true;
+                }
+            }
+            if matches!(p.state(), PlayerState::Failed(_))
+                && !self.video_remuxing
+                && self.video_remuxed_note.is_none()
+                && let Some(vp) = asset.video_path.clone()
+            {
+                self.start_video_remux(asset.id, vp, asset.stem);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn jump_to_inp_record(&mut self, id: u32) {
         self.selected_inp_id = Some(id);
         self.nav = NavSection::DbInp;
@@ -487,6 +836,48 @@ impl AppState {
                     }
                     if let Some(h) = histogram {
                         self.histograms.insert(asset_id, *h);
+                    }
+                }
+                BgMessage::PreviewLoaded { key, result } => {
+                    self.pending_previews.remove(&key);
+                    match result {
+                        Ok((w, h, rgba, hist)) => {
+                            let asset_id = key.split(':').next().unwrap_or("").to_string();
+                            self.previews
+                                .insert(key, (Pixels::from_rgba(w, h, rgba), w, h));
+                            if !asset_id.is_empty() {
+                                self.histograms.insert(asset_id, *hist);
+                            }
+                        }
+                        Err(e) => {
+                            self.preview_errors.insert(key, e);
+                        }
+                    }
+                }
+                BgMessage::VideoRemuxed { asset_id, result } => {
+                    self.video_remuxing = false;
+                    if self.video_asset_id.as_deref() == Some(asset_id.as_str()) {
+                        match result {
+                            Ok(temp_mp4) => {
+                                let src = MediaSource::from(temp_mp4.to_string_lossy().into_owned());
+                                let player = Player::new(src);
+                                player.set_looping(true);
+                                player.set_muted(true);
+                                if let Some(w) = &self.waker {
+                                    player.set_waker(w.clone());
+                                }
+                                player.play();
+                                self.video_player = Some(player);
+                                self.video_filmstrip = None;
+                                self.video_remuxed_note = Some(
+                                    "Audio remuxed to AAC in temp dir for Windows playback (original on card untouched)"
+                                        .into(),
+                                );
+                            }
+                            Err(e) => {
+                                self.video_remuxed_note = Some(format!("Remux failed: {e}"));
+                            }
+                        }
                     }
                 }
             }

@@ -4,8 +4,8 @@ mod state;
 mod theme;
 mod views;
 
-use rune::{App, AppSpec, Tx, Waker};
-use state::{AppState, NavSection};
+use rune::{App, AppSpec, Key, KeyEvent, Tx, Waker};
+use state::{AppState, DecodeMode, NavSection};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -35,10 +35,20 @@ fn init() -> AppState {
             };
         } else if let Some(stem) = a.strip_prefix("--select=") {
             s.select_by_stem(stem);
+        } else if a == "--raw" {
+            s.decode_mode = DecodeMode::Arw2Raw14Bit;
         }
     }
     if is_snap {
         s.preload_thumbs_sync(12);
+        if s.nav == NavSection::Viewer {
+            s.preload_selected_preview_sync();
+            if let Some(asset) = s.selected_asset().cloned()
+                && matches!(asset.kind, sony_card::MediaKind::VideoMp4 | sony_card::MediaKind::VideoMts)
+            {
+                s.ensure_video_player(&asset);
+            }
+        }
     }
     s
 }
@@ -49,21 +59,62 @@ fn setup(s: &mut AppState, waker: Waker) {
 }
 
 fn poll(s: &mut AppState, _dt: f64, tx: &mut Tx) -> bool {
-    let changed = s.drain_bg();
+    let mut changed = s.drain_bg();
     if s.card.is_some() {
         s.request_missing_thumbs();
     }
-    if s.loading_card || !s.pending_thumbs.is_empty() {
-        tx.wake_after(Duration::from_millis(60));
+    if s.nav == NavSection::Viewer {
+        s.ensure_selected_preview();
+        if s.poll_video_updates() {
+            changed = true;
+        }
+    }
+    if s.loading_card
+        || !s.pending_thumbs.is_empty()
+        || !s.pending_previews.is_empty()
+        || s.video_remuxing
+        || s.video_player.as_ref().is_some_and(|p| p.is_playing())
+    {
+        tx.wake_after(Duration::from_millis(50));
     }
     changed
+}
+
+fn on_key(s: &mut AppState, event: &KeyEvent, _tx: &mut Tx) -> bool {
+    if s.nav != NavSection::Viewer {
+        return false;
+    }
+    match &event.key {
+        Key::Left => s.step_selected_asset(-1),
+        Key::Right => s.step_selected_asset(1),
+        Key::Text(t) if t.eq_ignore_ascii_case("r") => {
+            s.decode_mode = match s.decode_mode {
+                DecodeMode::EmbeddedPreview => DecodeMode::Arw2Raw14Bit,
+                DecodeMode::Arw2Raw14Bit => DecodeMode::EmbeddedPreview,
+            };
+            s.ensure_selected_preview();
+        }
+        Key::Text(t) if t.eq_ignore_ascii_case("f") => s.show_faces = !s.show_faces,
+        Key::Text(t) if t == " " => {
+            if let Some(p) = &s.video_player {
+                if p.is_playing() {
+                    p.pause();
+                } else {
+                    p.play();
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn main() {
     let spec = AppSpec {
         setup: Some(setup),
         poll: Some(poll),
-        ..AppSpec::new("Sony Image DB Viewer", (1280.0, 820.0), init, views::root_view)
+        on_key: Some(on_key),
+        ..AppSpec::new("Sony Image DB Viewer", (1360.0, 860.0), init, views::root_view)
     };
     App::new(spec).run();
 }
@@ -127,6 +178,51 @@ mod tests {
         let a11y = format!("{}", rt.accessibility_json());
         assert!(a11y.contains("ISA07532"), "missing ISA07532 in gallery");
         assert!(a11y.contains("RGB Histogram"), "missing RGB Histogram in inspector");
+    }
+
+    #[test]
+    fn face_box_orientation_transform_matches_exif() {
+        // Landscape sensor 6000x4000, box at (1000, 500) size (600, 400)
+        let b1 = state::transform_face_box(1000, 500, 600, 400, 6000.0, 4000.0, 1, "F1".into());
+        assert!((b1.x - 1000.0 / 6000.0).abs() < 1e-4);
+        assert!((b1.y - 500.0 / 4000.0).abs() < 1e-4);
+        assert!((b1.w - 600.0 / 6000.0).abs() < 1e-4);
+        assert!((b1.h - 400.0 / 4000.0).abs() < 1e-4);
+
+        // Orientation 8 (270° CW): swaps x/y axes and flips y
+        let b8 = state::transform_face_box(1000, 500, 600, 400, 6000.0, 4000.0, 8, "F1".into());
+        assert!((b8.x - 500.0 / 4000.0).abs() < 1e-4);
+        assert!((b8.y - (6000.0 - 1600.0) / 6000.0).abs() < 1e-4);
+        assert!((b8.w - 400.0 / 4000.0).abs() < 1e-4);
+        assert!((b8.h - 600.0 / 6000.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn headless_lightbox_and_video_views_render() {
+        let mut s = AppState::new(AppState::default_card_path());
+        if s.card.is_none() {
+            return;
+        }
+        assert!(s.select_by_stem("ISA07533"));
+        s.nav = NavSection::Viewer;
+        s.preload_selected_preview_sync();
+        let mut rt = Runtime::new(s, views::root_view, (1400.0, 860.0), Env::new(true, 1.0));
+        let _ = rt.frame(0.016);
+        let a11y = format!("{}", rt.accessibility_json());
+        assert!(a11y.contains("ISA07533"), "missing ISA07533 in lightbox");
+        assert!(a11y.contains("Faces"), "missing Faces toggle");
+
+        let mut sv = AppState::new(AppState::default_card_path());
+        assert!(sv.select_by_stem("C0001"));
+        sv.nav = NavSection::Viewer;
+        if let Some(asset) = sv.selected_asset().cloned() {
+            sv.ensure_video_player(&asset);
+        }
+        let mut rtv = Runtime::new(sv, views::root_view, (1400.0, 860.0), Env::new(true, 1.0));
+        let _ = rtv.frame(0.016);
+        let a11yv = format!("{}", rtv.accessibility_json());
+        assert!(a11yv.contains("C0001"), "missing C0001 in video player");
+        assert!(a11yv.contains("Face Timeline"), "missing Face Timeline");
     }
 
     #[test]

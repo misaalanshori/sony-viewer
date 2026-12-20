@@ -8,6 +8,7 @@ use crate::theme;
 pub mod gallery;
 pub mod inspector;
 pub mod overview;
+pub mod viewer;
 
 static ICON_OVERVIEW: Icon = Icon {
     name: "sony-overview",
@@ -130,6 +131,7 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let main_content = match s.nav {
         NavSection::Overview => overview::view_overview(s, &k),
         NavSection::Gallery => gallery::view_gallery(s, &k),
+        NavSection::Viewer => viewer::view_viewer(s, &k),
         NavSection::HexViewer => overview::view_hex_inspector(s, &k),
         other => placeholder_view(other, s, &k),
     };
