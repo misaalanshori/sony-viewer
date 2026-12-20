@@ -246,7 +246,7 @@ fn walk_boxes(
                 summary = format!("sample_size={sample_size} count={sample_count}");
                 ctx.current_stsz = Some((sample_size, sample_count));
             }
-            "stco" if body_len >= 8 && body_len <= 2_097_152 => {
+            "stco" if (8..=2_097_152).contains(&body_len) => {
                 let b = read_exact_at(f, body_off, body_len as usize)?;
                 let count = u32::from_be_bytes([b[4], b[5], b[6], b[7]]) as usize;
                 let mut offsets = Vec::with_capacity(count.min((b.len() - 8) / 4));
@@ -262,7 +262,7 @@ fn walk_boxes(
                 summary = format!("chunks={}", offsets.len());
                 ctx.current_stco = offsets;
             }
-            "stsc" if body_len >= 8 && body_len <= 2_097_152 => {
+            "stsc" if (8..=2_097_152).contains(&body_len) => {
                 let b = read_exact_at(f, body_off, body_len as usize)?;
                 let count = u32::from_be_bytes([b[4], b[5], b[6], b[7]]) as usize;
                 let mut entries = Vec::with_capacity(count.min((b.len() - 8) / 12));

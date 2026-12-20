@@ -30,7 +30,7 @@ impl RgbHistogram {
         let mut g = [0u32; 256];
         let mut b = [0u32; 256];
         let mut luma = [0u32; 256];
-        for px in rgba.chunks_exact(4) {
+        for px in rgba.as_chunks::<4>().0 {
             let rv = px[0];
             let gv = px[1];
             let bv = px[2];

@@ -22,7 +22,7 @@ pub fn decode_arw2_to_rgba(
     }
     let w = meta.raw_width as usize;
     let h = meta.raw_height as usize;
-    if w == 0 || h == 0 || w % 32 != 0 {
+    if w == 0 || h == 0 || !w.is_multiple_of(32) {
         return Err(SonyError::InvalidFormat(format!(
             "invalid ARW2 sensor dimensions {w}x{h}"
         )));
@@ -51,16 +51,16 @@ pub fn decode_arw2_to_rgba(
     let bl_b = f32::from(meta.black_level[3]);
     let wl = (meta.white_level as f32 - bl_r).max(1.0);
 
-    // White balance gains from Sony SubIFD tag 0x7313 (RGGB) with grey-world fallback.
+    // White balance multipliers from Sony SubIFD tag 0x7313 (RGGB, scaled by green) with grey-world fallback.
     let (gain_r, gain_g, gain_b) = if meta.wb_rggb_levels[0] > 0
         && meta.wb_rggb_levels[1] > 0
         && meta.wb_rggb_levels[3] > 0
     {
         let g = f32::from(meta.wb_rggb_levels[1]);
         (
-            g / f32::from(meta.wb_rggb_levels[0]),
+            f32::from(meta.wb_rggb_levels[0]) / g,
             1.0f32,
-            g / f32::from(meta.wb_rggb_levels[3]),
+            f32::from(meta.wb_rggb_levels[3]) / g,
         )
     } else {
         auto_wb_gains(&bayer, w, ox, oy, half_w, half_h, bl_r, bl_g1, bl_g2, bl_b)
@@ -126,7 +126,7 @@ pub fn decompress_arw2_strip(
     height: usize,
     tone_curve_knots: [u16; 4],
 ) -> Result<Vec<u16>, SonyError> {
-    if width % 32 != 0 {
+    if !width.is_multiple_of(32) {
         return Err(SonyError::InvalidFormat(format!(
             "ARW2 width must be multiple of 32, got {width}"
         )));
