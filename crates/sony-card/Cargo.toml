@@ -1,0 +1,10 @@
+[package]
+name = "sony-card"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+roxmltree.workspace = true
+thiserror.workspace = true
+zune-jpeg.workspace = true

@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sony-card",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.dependencies]
+roxmltree = "0.20"
+thiserror = "2"
+zune-jpeg = "0.4"
