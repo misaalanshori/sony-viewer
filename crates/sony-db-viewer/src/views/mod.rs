@@ -11,9 +11,16 @@ pub mod db_int;
 pub mod db_m4root;
 pub mod db_prv;
 pub mod gallery;
+pub mod home;
 pub mod inspector;
 pub mod overview;
 pub mod viewer;
+
+static ICON_HOME: Icon = Icon {
+    name: "sony-home",
+    view: 16.0,
+    body: r#"<path d="M2.5 7.2L8 2.5L13.5 7.2V13.2C13.5 13.5 13.2 13.8 12.9 13.8H9.7V9.8H6.3V13.8H3.1C2.8 13.8 2.5 13.5 2.5 13.2V7.2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/>"#,
+};
 
 static ICON_OVERVIEW: Icon = Icon {
     name: "sony-overview",
@@ -39,47 +46,103 @@ static ICON_HEX: Icon = Icon {
 pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let k = theme::sony_kit(s.dark);
 
+    let status_bar = row()
+        .w_full()
+        .h(26.0)
+        .px(12.0)
+        .items_center()
+        .justify_between()
+        .fill(theme::subtle_surface(s.dark))
+        .child(
+            text(&s.status_line)
+                .font(k.ty.small)
+                .color(k.c.text_weak)
+                .truncate(),
+        )
+        .child(
+            text(if s.loading_card {
+                "Loading…"
+            } else {
+                "Read-only mode"
+            })
+            .font(k.ty.small)
+            .color(theme::status_ok(s.dark)),
+        );
+
+    let attach_drop = |el: El| {
+        el.on_drop_files(|st: &mut AppState, paths: &[std::path::PathBuf], _| {
+            if let Some(p) = paths.first() {
+                let target = if p.is_dir() {
+                    p.clone()
+                } else {
+                    p.parent().unwrap_or(p).to_path_buf()
+                };
+                st.load_card_sync_or_async(target, true);
+            }
+        })
+    };
+
+    if s.nav == NavSection::Home && s.card.is_none() {
+        return attach_drop(
+            col()
+                .w_full()
+                .h_full()
+                .min_h(0.0)
+                .fill(k.c.bg_base)
+                .child(col().grow(1.0).min_h(0.0).w_full().child(home::view_home(s, &k)))
+                .child(status_bar),
+        );
+    }
+
+    let mut trailing = row().gap(6.0).items_center().child(
+        Button::new("Open Card…")
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Small)
+            .on_press(|_s: &mut AppState, tx: &mut rune::Tx| {
+                let opts = rune::FileDialogOptions {
+                    title: "Select Sony Memory Card Root Folder".into(),
+                    ..Default::default()
+                };
+                tx.open_folder(opts, |st: &mut AppState, res, _| {
+                    if let Ok(Some(folder)) = res {
+                        st.load_card_sync_or_async(folder, true);
+                    }
+                });
+            })
+            .build(&k)
+            .key("btn-open-card"),
+    );
+    if s.card.is_some() {
+        trailing = trailing.child(
+            Button::new("Close Card")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|st: &mut AppState| st.close_card())
+                .build(&k)
+                .key("btn-close-card"),
+        );
+    }
+    trailing = trailing
+        .child(
+            Button::new("Inspector")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|st: &mut AppState| st.inspector.toggle())
+                .build(&k)
+                .key("btn-inspector"),
+        )
+        .child(
+            Button::new(if s.dark { "Light" } else { "Dark" })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|st: &mut AppState| st.dark = !st.dark)
+                .build(&k)
+                .key("btn-theme"),
+        );
+
     let toolbar = Toolbar::new()
         .title(format!("Sony Image DB Viewer — {}", s.nav.title()))
-        .trailing(
-            row()
-                .gap(6.0)
-                .items_center()
-                .child(
-                    Button::new("Open Card…")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Small)
-                        .on_press(|_s: &mut AppState, tx: &mut rune::Tx| {
-                            let opts = rune::FileDialogOptions {
-                                title: "Select Sony Memory Card Root Folder".into(),
-                                ..Default::default()
-                            };
-                            tx.open_folder(opts, |st: &mut AppState, res, _| {
-                                if let Ok(Some(folder)) = res {
-                                    st.load_card_sync_or_async(folder, true);
-                                }
-                            });
-                        })
-                        .build(&k)
-                        .key("btn-open-card"),
-                )
-                .child(
-                    Button::new("Inspector")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(|st: &mut AppState| st.inspector.toggle())
-                        .build(&k)
-                        .key("btn-inspector"),
-                )
-                .child(
-                    Button::new(if s.dark { "Light" } else { "Dark" })
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(|st: &mut AppState| st.dark = !st.dark)
-                        .build(&k)
-                        .key("btn-theme"),
-                ),
-        );
+        .trailing(trailing);
 
     let nav_row = |label: &str, icon: &'static Icon, target: NavSection, count: Option<usize>| {
         let mut r = SidebarRow::new(label)
@@ -110,6 +173,10 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .inset(0.0)
         .header_padding(8.0, 8.0)
         .section(
+            SidebarSection::new("Start")
+                .rows([nav_row("Main Menu", &ICON_HOME, NavSection::Home, None)]),
+        )
+        .section(
             SidebarSection::new("Media")
                 .rows([
                     nav_row("Card Overview", &ICON_OVERVIEW, NavSection::Overview, None),
@@ -134,6 +201,7 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .build(&k);
 
     let main_content = match s.nav {
+        NavSection::Home => home::view_home(s, &k),
         NavSection::Overview => overview::view_overview(s, &k),
         NavSection::Gallery => gallery::view_gallery(s, &k),
         NavSection::Viewer => viewer::view_viewer(s, &k),
@@ -145,29 +213,6 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         NavSection::HexViewer => overview::view_hex_inspector(s, &k),
     };
 
-    let status_bar = row()
-        .w_full()
-        .h(26.0)
-        .px(12.0)
-        .items_center()
-        .justify_between()
-        .fill(theme::subtle_surface(s.dark))
-        .child(
-            text(&s.status_line)
-                .font(k.ty.small)
-                .color(k.c.text_weak)
-                .truncate(),
-        )
-        .child(
-            text(if s.loading_card {
-                "Loading…"
-            } else {
-                "Read-only mode"
-            })
-            .font(k.ty.small)
-            .color(theme::status_ok(s.dark)),
-        );
-
     let main_col = col()
         .w_full()
         .h_full()
@@ -177,24 +222,16 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
 
     let inspector_content = inspector::view_inspector(s, &k);
 
-    SplitView::new(main_col)
-        .toolbar(toolbar)
-        .sidebar(&s.sidebar, |st: &mut AppState| &mut st.sidebar, sidebar)
-        .inspector(
-            &s.inspector,
-            |st: &mut AppState| &mut st.inspector,
-            inspector_content,
-        )
-        .window_drag(true)
-        .build(&k)
-        .on_drop_files(|st: &mut AppState, paths: &[std::path::PathBuf], _| {
-            if let Some(p) = paths.first() {
-                let target = if p.is_dir() {
-                    p.clone()
-                } else {
-                    p.parent().unwrap_or(p).to_path_buf()
-                };
-                st.load_card_sync_or_async(target, true);
-            }
-        })
+    attach_drop(
+        SplitView::new(main_col)
+            .toolbar(toolbar)
+            .sidebar(&s.sidebar, |st: &mut AppState| &mut st.sidebar, sidebar)
+            .inspector(
+                &s.inspector,
+                |st: &mut AppState| &mut st.inspector,
+                inspector_content,
+            )
+            .window_drag(true)
+            .build(&k),
+    )
 }

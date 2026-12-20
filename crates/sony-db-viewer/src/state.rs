@@ -11,6 +11,7 @@ use sony_card::{HexSlice, MediaAsset, MediaKind, SonyCard};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavSection {
+    Home,
     Overview,
     Gallery,
     Viewer,
@@ -25,6 +26,7 @@ pub enum NavSection {
 impl NavSection {
     pub fn title(self) -> &'static str {
         match self {
+            NavSection::Home => "Main Menu",
             NavSection::Overview => "Card Overview",
             NavSection::Gallery => "Media Gallery",
             NavSection::Viewer => "Lightbox / Player",
@@ -143,6 +145,73 @@ pub enum BgMessage {
         asset_id: String,
         result: Result<PathBuf, String>,
     },
+    DrivesScanned(Vec<sony_card::DetectedCard>),
+}
+
+pub const MAX_RECENT_CARDS: usize = 8;
+
+pub fn default_recent_cards_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|d| PathBuf::from(d).join("sony-db-viewer").join("recent_cards.txt"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state")))
+            .map(|d| d.join("sony-db-viewer").join("recent_cards.txt"))
+    }
+}
+
+pub fn load_recent_cards_from(path: &Path) -> Vec<PathBuf> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .take(MAX_RECENT_CARDS)
+        .collect()
+}
+
+pub fn save_recent_cards_to(path: &Path, items: &[PathBuf]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body: String = items
+        .iter()
+        .take(MAX_RECENT_CARDS)
+        .map(|p| format!("{}\n", p.to_string_lossy()))
+        .collect();
+    let _ = std::fs::write(path, body);
+}
+
+fn path_eq_key(p: &Path) -> String {
+    let s = p.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        s.trim_end_matches('\\').to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s.trim_end_matches('/').to_string()
+    }
+}
+
+pub fn record_recent_card_to(path: Option<&Path>, items: &mut Vec<PathBuf>, card_root: PathBuf) {
+    let key = path_eq_key(&card_root);
+    items.retain(|existing| path_eq_key(existing) != key);
+    items.insert(0, card_root);
+    items.truncate(MAX_RECENT_CARDS);
+    if let Some(p) = path {
+        save_recent_cards_to(p, items);
+    }
 }
 
 pub struct AppState {
@@ -153,6 +222,9 @@ pub struct AppState {
     pub card_path: Option<PathBuf>,
     pub card: Option<SonyCard>,
     pub loading_card: bool,
+    pub detected_cards: Vec<sony_card::DetectedCard>,
+    pub scanning_drives: bool,
+    pub recent_cards: Vec<PathBuf>,
     pub error_banner: Option<String>,
     pub status_line: String,
     pub selected_asset_idx: Option<usize>,
@@ -207,10 +279,16 @@ impl AppState {
             dark: true,
             sidebar: PaneState::new(226.0).range(180.0, 320.0),
             inspector: PaneState::new(300.0).range(250.0, 440.0),
-            nav: NavSection::Overview,
+            nav: NavSection::Home,
             card_path: initial_path.clone(),
             card: None,
             loading_card: false,
+            detected_cards: Vec::new(),
+            scanning_drives: false,
+            recent_cards: default_recent_cards_path()
+                .as_deref()
+                .map(load_recent_cards_from)
+                .unwrap_or_default(),
             error_banner: None,
             status_line: "Ready — open a Sony camera memory card folder".into(),
             selected_asset_idx: None,
@@ -327,7 +405,11 @@ impl AppState {
         if !card.assets.is_empty() {
             self.selected_asset_idx = Some(0);
             self.nav = NavSection::Gallery;
+        } else if self.nav == NavSection::Home {
+            self.nav = NavSection::Overview;
         }
+        let rec_path = default_recent_cards_path();
+        record_recent_card_to(rec_path.as_deref(), &mut self.recent_cards, path);
         if let Some(first_file) = card
             .files
             .iter()
@@ -860,6 +942,10 @@ impl AppState {
                         }
                     }
                 }
+                BgMessage::DrivesScanned(cards) => {
+                    self.scanning_drives = false;
+                    self.detected_cards = cards;
+                }
                 BgMessage::VideoRemuxed { asset_id, result } => {
                     self.video_remuxing = false;
                     if self.video_asset_id.as_deref() == Some(asset_id.as_str()) {
@@ -891,12 +977,70 @@ impl AppState {
         changed
     }
 
-    pub fn default_card_path() -> Option<PathBuf> {
-        let d = Path::new(r"D:\");
-        if d.join("AVF_INFO").exists() || d.join("DCIM").exists() {
-            Some(d.to_path_buf())
-        } else {
-            None
+    pub fn scan_detected_cards_async(&mut self) {
+        if self.scanning_drives {
+            return;
+        }
+        self.scanning_drives = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let cards = sony_card::detect_system_sony_cards();
+            let _ = tx.send(BgMessage::DrivesScanned(cards));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn scan_detected_cards_sync(&mut self) {
+        self.scanning_drives = false;
+        self.detected_cards = sony_card::detect_system_sony_cards();
+    }
+
+    pub fn close_card(&mut self) {
+        self.card = None;
+        self.card_path = None;
+        self.loading_card = false;
+        self.error_banner = None;
+        self.selected_asset_idx = None;
+        self.media_filter = MediaFilter::All;
+        self.lens_filter = None;
+        self.search = TextEdit::new("");
+        self.thumbs.clear();
+        self.arw_metas.clear();
+        self.histograms.clear();
+        self.pending_thumbs.clear();
+        self.failed_thumbs.clear();
+        self.previews.clear();
+        self.pending_previews.clear();
+        self.preview_errors.clear();
+        self.video_asset_id = None;
+        self.video_player = None;
+        self.video_filmstrip = None;
+        self.video_remuxing = false;
+        self.video_remuxed_note = None;
+        self.video_last_time = 0.0;
+        self.video_rtmd_sample = None;
+        self.video_rtmd_frame = None;
+        self.zoom = 1.0;
+        self.pan = (0.0, 0.0);
+        self.inp_type_filter = None;
+        self.selected_inp_id = None;
+        self.selected_prv_idx = None;
+        self.hex_file_path = None;
+        self.hex_file_label.clear();
+        self.hex_offset = 0;
+        self.hex_slice = None;
+        self.hex_error = None;
+        self.nav = NavSection::Home;
+        self.status_line = "Ready — open a Sony camera memory card folder".into();
+    }
+
+    pub fn clear_recent_cards(&mut self) {
+        self.recent_cards.clear();
+        if let Some(p) = default_recent_cards_path() {
+            save_recent_cards_to(&p, &self.recent_cards);
         }
     }
 }

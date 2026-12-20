@@ -16,12 +16,12 @@ fn init() -> AppState {
     let initial = args
         .iter()
         .find(|a| !a.starts_with('-'))
-        .map(PathBuf::from)
-        .or_else(AppState::default_card_path);
+        .map(PathBuf::from);
     let mut s = AppState::new(initial);
     for a in args {
         if let Some(v) = a.strip_prefix("--view=") {
             s.nav = match v {
+                "home" => NavSection::Home,
                 "overview" => NavSection::Overview,
                 "gallery" => NavSection::Gallery,
                 "viewer" => NavSection::Viewer,
@@ -40,6 +40,9 @@ fn init() -> AppState {
         }
     }
     if is_snap {
+        if s.nav == NavSection::Home {
+            s.scan_detected_cards_sync();
+        }
         s.preload_thumbs_sync(12);
         if s.nav == NavSection::Viewer {
             s.preload_selected_preview_sync();
@@ -55,7 +58,10 @@ fn init() -> AppState {
 
 fn setup(s: &mut AppState, waker: Waker) {
     s.waker = Some(waker);
-    s.request_missing_thumbs();
+    s.scan_detected_cards_async();
+    if s.card.is_some() {
+        s.request_missing_thumbs();
+    }
 }
 
 fn poll(s: &mut AppState, _dt: f64, tx: &mut Tx) -> bool {
@@ -70,6 +76,7 @@ fn poll(s: &mut AppState, _dt: f64, tx: &mut Tx) -> bool {
         }
     }
     if s.loading_card
+        || s.scanning_drives
         || !s.pending_thumbs.is_empty()
         || !s.pending_previews.is_empty()
         || s.video_remuxing
@@ -125,16 +132,25 @@ mod tests {
     use crate::state::MediaFilter;
     use rune::{Env, Runtime};
 
+    fn sample_card_path() -> Option<PathBuf> {
+        let d = std::path::Path::new(r"D:\");
+        if d.join("AVF_INFO").exists() || d.join("DCIM").exists() {
+            Some(d.to_path_buf())
+        } else {
+            None
+        }
+    }
+
     #[test]
     fn headless_runtime_renders_overview_and_switches_to_hex() {
-        let state = AppState::new(AppState::default_card_path());
+        let state = AppState::new(sample_card_path());
         let mut rt = Runtime::new(state, views::root_view, (1280.0, 820.0), Env::new(true, 1.0));
         let _ = rt.frame(0.016);
         let a11y = format!("{}", rt.accessibility_json());
         assert!(a11y.contains("Card Overview"), "missing Card Overview in tree");
         assert!(a11y.contains("Hex Inspector"), "missing Hex Inspector in tree");
 
-        let mut s2 = AppState::new(AppState::default_card_path());
+        let mut s2 = AppState::new(sample_card_path());
         s2.nav = NavSection::HexViewer;
         let mut rt2 = Runtime::new(s2, views::root_view, (1280.0, 820.0), Env::new(true, 1.0));
         let _ = rt2.frame(0.016);
@@ -144,7 +160,7 @@ mod tests {
 
     #[test]
     fn gallery_filters_and_sorting_work_on_real_card() {
-        let mut s = AppState::new(AppState::default_card_path());
+        let mut s = AppState::new(sample_card_path());
         if s.card.is_none() {
             return;
         }
@@ -170,7 +186,7 @@ mod tests {
 
     #[test]
     fn headless_gallery_renders_thumbs_and_inspector() {
-        let mut s = AppState::new(AppState::default_card_path());
+        let mut s = AppState::new(sample_card_path());
         s.nav = NavSection::Gallery;
         s.preload_thumbs_sync(4);
         let mut rt = Runtime::new(s, views::root_view, (1400.0, 860.0), Env::new(true, 1.0));
@@ -199,7 +215,7 @@ mod tests {
 
     #[test]
     fn headless_lightbox_and_video_views_render() {
-        let mut s = AppState::new(AppState::default_card_path());
+        let mut s = AppState::new(sample_card_path());
         if s.card.is_none() {
             return;
         }
@@ -212,7 +228,7 @@ mod tests {
         assert!(a11y.contains("ISA07533"), "missing ISA07533 in lightbox");
         assert!(a11y.contains("Faces"), "missing Faces toggle");
 
-        let mut sv = AppState::new(AppState::default_card_path());
+        let mut sv = AppState::new(sample_card_path());
         assert!(sv.select_by_stem("C0001"));
         sv.nav = NavSection::Viewer;
         if let Some(asset) = sv.selected_asset().cloned() {
@@ -228,6 +244,7 @@ mod tests {
     #[test]
     fn every_nav_section_renders_cleanly_on_real_card() {
         let sections = [
+            (NavSection::Home, "Open Sony Card Folder"),
             (NavSection::Overview, "Database Integrity Audit"),
             (NavSection::Gallery, "ISA07532"),
             (NavSection::Viewer, "Faces"),
@@ -239,7 +256,7 @@ mod tests {
             (NavSection::HexViewer, "Offset"),
         ];
         for (nav, expected) in sections {
-            let mut s = AppState::new(AppState::default_card_path());
+            let mut s = AppState::new(sample_card_path());
             if s.card.is_none() {
                 return;
             }
@@ -259,7 +276,7 @@ mod tests {
 
     #[test]
     fn theme_toggle_and_hex_paging_work() {
-        let mut s = AppState::new(AppState::default_card_path());
+        let mut s = AppState::new(sample_card_path());
         assert!(s.dark);
         s.dark = false;
         assert!(!s.dark);
@@ -273,7 +290,7 @@ mod tests {
 
     #[test]
     fn gallery_and_other_panes_scroll_with_mouse_wheel() {
-        let path = AppState::default_card_path();
+        let path = sample_card_path();
         if path.is_none() {
             return;
         }
@@ -322,5 +339,95 @@ mod tests {
         let mut rt_inp = Runtime::new(s_inp, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
         assert_scrolls(&mut rt_inp, "db-inp-scroll", 0.0, -120.0);
         assert_scrolls(&mut rt_inp, "db-inp-list-scroll", 0.0, -120.0);
+    }
+
+    #[test]
+    fn default_startup_opens_main_menu_without_hardcoded_card() {
+        let s = AppState::new(None);
+        assert_eq!(s.nav, NavSection::Home);
+        assert!(s.card.is_none());
+        assert!(s.card_path.is_none());
+
+        let mut rt = Runtime::new(s, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
+        let _ = rt.frame(0.016);
+        let a11y = format!("{}", rt.accessibility_json());
+        assert!(a11y.contains("Open Sony Card Folder"), "missing open button");
+        assert!(a11y.contains("Detected Sony Cards"), "missing detected section");
+        assert!(a11y.contains("Recent Folders"), "missing recent section");
+        assert!(a11y.contains("Sony Alpha"), "missing Sony Alpha hero text");
+    }
+
+    #[test]
+    fn recent_cards_persistence_round_trips_and_deduplicates() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sony_db_viewer_recent_test_{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        assert!(state::load_recent_cards_from(&tmp).is_empty());
+
+        let mut list = Vec::new();
+        for i in 0..10 {
+            state::record_recent_card_to(
+                Some(&tmp),
+                &mut list,
+                PathBuf::from(format!(r"C:\Cards\Card{i}")),
+            );
+        }
+        assert_eq!(list.len(), state::MAX_RECENT_CARDS);
+        assert_eq!(list[0], PathBuf::from(r"C:\Cards\Card9"));
+
+        // Re-record an existing entry -> moves to front, no duplicate.
+        state::record_recent_card_to(
+            Some(&tmp),
+            &mut list,
+            PathBuf::from(r"C:\Cards\Card5"),
+        );
+        assert_eq!(list.len(), state::MAX_RECENT_CARDS);
+        assert_eq!(list[0], PathBuf::from(r"C:\Cards\Card5"));
+
+        let reloaded = state::load_recent_cards_from(&tmp);
+        assert_eq!(reloaded, list);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn close_card_clears_state_and_returns_to_main_menu() {
+        let path = sample_card_path();
+        if path.is_none() {
+            return;
+        }
+        let mut s = AppState::new(path);
+        assert!(s.card.is_some());
+        assert_ne!(s.nav, NavSection::Home);
+
+        s.close_card();
+        assert!(s.card.is_none());
+        assert!(s.card_path.is_none());
+        assert!(s.selected_asset_idx.is_none());
+        assert_eq!(s.nav, NavSection::Home);
+    }
+
+    #[test]
+    fn main_menu_scrolls_on_short_window() {
+        let s = AppState::new(None);
+        let mut rt = Runtime::new(s, views::root_view, (1100.0, 520.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let max_y = rt.scroll_max_f64("home-scroll").map(|(_, m)| m).unwrap_or(0.0);
+        assert!(max_y > 0.0, "expected home-scroll to overflow at 520px height, got {max_y}");
+        let info = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("home-scroll"))
+            .expect("missing home-scroll");
+        let cx = info.rect[0] + info.rect[2] * 0.5;
+        let cy = info.rect[1] + info.rect[3] * 0.5;
+        rt.wheel(cx, cy, -180.0);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let off_y = rt.scroll_offset_f64("home-scroll").map(|(_, o)| o).unwrap_or(0.0);
+        assert!(off_y > 10.0, "expected home-scroll to move, got {off_y}");
     }
 }
