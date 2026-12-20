@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod avf_inp;
 pub mod types;
 
 pub use types::{
