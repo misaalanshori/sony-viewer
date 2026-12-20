@@ -235,31 +235,13 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             .build(&k),
     )
     .on_edge_drag(SwipeEdge::Left, 24.0, |st: &mut AppState, d: &mut Drag, _| {
-        match d.phase {
-            Phase::Down => d.set_data_xy([0.0, 0.0]),
-            Phase::Move => {
-                let prev = d.data_xy();
-                d.set_data_xy([prev[0] + d.dx, prev[1] + d.dy]);
-            }
-            Phase::Up => {
-                if !d.cancelled() && d.data_xy()[0] > 36.0 {
-                    st.sidebar.set_open(true);
-                }
-            }
+        if matches!(d.phase, Phase::Up) && !d.cancelled() && d.dx > 36.0 {
+            st.sidebar.set_open(true);
         }
     })
     .on_edge_drag(SwipeEdge::Right, 24.0, |st: &mut AppState, d: &mut Drag, _| {
-        match d.phase {
-            Phase::Down => d.set_data_xy([0.0, 0.0]),
-            Phase::Move => {
-                let prev = d.data_xy();
-                d.set_data_xy([prev[0] + d.dx, prev[1] + d.dy]);
-            }
-            Phase::Up => {
-                if !d.cancelled() && d.data_xy()[0] < -36.0 {
-                    st.inspector.set_open(true);
-                }
-            }
+        if matches!(d.phase, Phase::Up) && !d.cancelled() && d.dx < -36.0 {
+            st.inspector.set_open(true);
         }
     })
 }

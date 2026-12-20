@@ -715,4 +715,85 @@ mod tests {
             "expected right edge swipe to open inspector"
         );
     }
+
+    #[test]
+    fn lightbox_drag_pan_tracks_pointer_one_to_one_across_multiple_moves() {
+        let path = sample_card_path();
+        if path.is_none() {
+            return;
+        }
+        let mut s = AppState::new(path);
+        assert!(s.select_by_stem("ISA07533"));
+        s.nav = NavSection::Viewer;
+        s.preload_selected_preview_sync();
+        s.lightbox_zoom_by(2.5, None);
+        let mut rt = Runtime::new(s, views::root_view, (1360.0, 860.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let stage = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("lightbox-stage"))
+            .expect("missing lightbox-stage");
+        let cx = stage.rect[0] + stage.rect[2] * 0.5;
+        let cy = stage.rect[1] + stage.rect[3] * 0.5;
+
+        // Multi-step mouse/touchpad drag: 10 steps of (+5, -3) = total (+50, -30)
+        rt.pointer_down(cx, cy);
+        for i in 1..=10 {
+            rt.pointer_move(cx + 5.0 * i as f32, cy - 3.0 * i as f32);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(cx + 50.0, cy - 30.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            (rt.state.pan.0 - 50.0).abs() < 1.5 && (rt.state.pan.1 - (-30.0)).abs() < 1.5,
+            "expected 1:1 mouse/touchpad drag pan (+50, -30), got {:?}",
+            rt.state.pan
+        );
+
+        // Multi-step 1-finger touch pan while zoomed: 10 steps of (-4, +2) = total (-40, +20)
+        let pan_before = rt.state.pan;
+        rt.touch(1, rune::TouchPhase::Started, cx, cy, 0.0);
+        for i in 1..=10 {
+            rt.touch(
+                1,
+                rune::TouchPhase::Moved,
+                cx - 4.0 * i as f32,
+                cy + 2.0 * i as f32,
+                0.01 * i as f64,
+            );
+            rt.frame(1.0 / 60.0);
+        }
+        rt.touch(1, rune::TouchPhase::Ended, cx - 40.0, cy + 20.0, 0.11);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            (rt.state.pan.0 - (pan_before.0 - 40.0)).abs() < 1.5
+                && (rt.state.pan.1 - (pan_before.1 + 20.0)).abs() < 1.5,
+            "expected 1:1 touch drag pan delta (-40, +20) from {pan_before:?}, got {:?}",
+            rt.state.pan
+        );
+
+        // Small touch wiggle at Fit zoom (total +20 pt < 55 pt threshold) must NOT swipe
+        rt.state.lightbox_reset_view();
+        rt.frame(1.0 / 60.0);
+        let idx_before = rt.state.selected_asset_idx;
+        rt.touch(2, rune::TouchPhase::Started, cx, cy, 0.2);
+        for i in 1..=10 {
+            rt.touch(
+                2,
+                rune::TouchPhase::Moved,
+                cx + 2.0 * i as f32,
+                cy,
+                0.2 + 0.01 * i as f64,
+            );
+            rt.frame(1.0 / 60.0);
+        }
+        rt.touch(2, rune::TouchPhase::Ended, cx + 20.0, cy, 0.31);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.selected_asset_idx, idx_before,
+            "small 20pt multi-step touch drag must not falsely trigger swipe navigation"
+        );
+    }
 }

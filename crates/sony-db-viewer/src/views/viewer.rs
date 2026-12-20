@@ -323,26 +323,28 @@ fn view_photo_lightbox(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> 
         })
         .on_drag(|st: &mut AppState, d: &mut Drag, _| {
             if st.zoom > 1.0 {
-                if matches!(d.phase, Phase::Move) {
-                    st.lightbox_pan_by(d.dx, d.dy);
-                }
-            } else if d.touch() {
                 match d.phase {
-                    Phase::Down => d.set_data_xy([0.0, 0.0]),
+                    Phase::Down => d.set_data_xy([st.pan.0, st.pan.1]),
                     Phase::Move => {
-                        let prev = d.data_xy();
-                        d.set_data_xy([prev[0] + d.dx, prev[1] + d.dy]);
+                        let start = d.data_xy();
+                        st.lightbox_set_pan(start[0] + d.dx, start[1] + d.dy);
                     }
                     Phase::Up => {
-                        let [total_dx, total_dy] = d.data_xy();
-                        if !d.cancelled()
-                            && total_dx.abs() > 55.0
-                            && total_dx.abs() > total_dy.abs() * 1.3
-                        {
-                            st.step_selected_asset(if total_dx < 0.0 { 1 } else { -1 });
+                        let start = d.data_xy();
+                        if d.escaped() {
+                            st.lightbox_set_pan(start[0], start[1]);
+                        } else if !d.cancelled() {
+                            st.lightbox_set_pan(start[0] + d.dx, start[1] + d.dy);
                         }
                     }
                 }
+            } else if d.touch()
+                && matches!(d.phase, Phase::Up)
+                && !d.cancelled()
+                && d.dx.abs() > 55.0
+                && d.dx.abs() > d.dy.abs() * 1.3
+            {
+                st.step_selected_asset(if d.dx < 0.0 { 1 } else { -1 });
             }
         })
         .child(stage_content);
@@ -494,7 +496,7 @@ fn view_video_player(s: &AppState, asset: &sony_card::MediaAsset, k: &Kit) -> El
             if let Some(p) = &st.video_player
                 && let Some(d_s) = p.duration().filter(|x| *x > 0.0)
             {
-                let frac = (d.x / 760.0).clamp(0.0, 1.0) as f64;
+                let frac = (d.x / d.w.max(1.0)).clamp(0.0, 1.0) as f64;
                 p.seek(frac * d_s);
             }
         })

@@ -687,6 +687,14 @@ impl AppState {
         self.clamp_lightbox_pan();
     }
 
+    pub fn lightbox_set_pan(&mut self, x: f32, y: f32) {
+        if self.zoom <= 1.0 || !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.pan = (x, y);
+        self.clamp_lightbox_pan();
+    }
+
     fn clamp_lightbox_pan(&mut self) {
         let (sw, sh) = self.lightbox_stage_size;
         let max_x = ((sw * (self.zoom - 1.0) * 0.6).max(300.0 * (self.zoom - 1.0))).max(0.0);
